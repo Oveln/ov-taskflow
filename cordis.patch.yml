@@ -39,8 +39,12 @@
           - id: skill-filesystem
             name: '@deepseek-ai/dsh-skill-filesystem'
             config:
+              # Resolve our own package instead of assuming baseUrl is this
+              # bundle's directory: a preset row is mounted by the profile, so
+              # baseUrl is the profile directory. Same idiom as the shipped
+              # presets; no colon-space, so it stays a scalar.
               customSkillDirs:
-                - !!js (() => { const p = process.getBuiltinModule('node:path'); const u = process.getBuiltinModule('node:url'); const b = baseUrl; const d = b.startsWith('file:') ? p.dirname(u.fileURLToPath(b)) : p.dirname(b); return p.join(d, 'skills') })()
+                - !!js process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:path').dirname(process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('ov-taskflow/package.json')), 'skills')
           - id: tool-skill
             name: '@deepseek-ai/dsh-tool-skill'
 
@@ -52,6 +56,10 @@
               applyPatch: false
           - id: tool-fs-search
             name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              # Required, no default: the deployment must choose the over-cap
+              # glob ordering. false keeps the modification-time head.
+              sampleOverCapGlobResults: false
           - id: tool-pwsh
             name: '@deepseek-ai/dsh-tool-pwsh'
             disabled: !!js process.platform !== 'win32'
@@ -165,6 +173,10 @@
               applyPatch: false
           - id: tool-fs-search
             name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              # Required, no default: the deployment must choose the over-cap
+              # glob ordering. false keeps the modification-time head.
+              sampleOverCapGlobResults: false
 
           - id: compaction
             name: cordis:group
@@ -209,6 +221,10 @@
               applyPatch: false
           - id: tool-fs-search
             name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              # Required, no default: the deployment must choose the over-cap
+              # glob ordering. false keeps the modification-time head.
+              sampleOverCapGlobResults: false
           - id: tool-pwsh
             name: '@deepseek-ai/dsh-tool-pwsh'
             disabled: !!js process.platform !== 'win32'
@@ -277,6 +293,10 @@
               applyPatch: false
           - id: tool-fs-search
             name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              # Required, no default: the deployment must choose the over-cap
+              # glob ordering. false keeps the modification-time head.
+              sampleOverCapGlobResults: false
           - id: tool-pwsh
             name: '@deepseek-ai/dsh-tool-pwsh'
             disabled: !!js process.platform !== 'win32'
