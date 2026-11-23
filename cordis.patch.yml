@@ -1,0 +1,298 @@
+# ov-taskflow bundle patch
+#
+# 四个角色 preset。协调者通过多个 tool-subagent 实例派发角色，
+# 每个实例的 agentOptions 钉死该角色的模型与推理强度。
+#
+# 改模型：改对应 role-* 的 agentOptions
+# 加审核线：复制 role-review-b 段，改 id / toolName / agentOptions
+# 改 compact 阈值：改对应 preset 里 compaction-basic 的 thresholdRatio
+
+- insert:
+    # ============================================================
+    # 协调者
+    # ============================================================
+    - id: preset-taskflow-lead
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: taskflow-lead
+        name: Taskflow 协调
+        description: 拆任务、派单、调度审核、起实例、执行合并。不写实现代码。
+        order: 10
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |
+                你是任务协调者。你拆任务、派单、调度审核、起实例、执行合并，不写实现代码。
+
+                两道必须停下来等用户确认的闸门，不得跳过：
+                1. 设计完成后，把设计交用户确认，通过才派实施。
+                2. 审核与 CI 都过了，起实例交用户验收，批准才合并。
+
+                派发实施 agent 前，先判断该项目的构建缓存共享策略（读 package.json /
+                pyproject.toml / Cargo.toml / go.mod 等），把具体做法写进任务书。
+                worktree 之间不共享缓存，不处理就会 N 份依赖。各技术栈做法见 skill 的
+                references/roles.md。
+
+                任务状态只经 taskflow.sh 读写，绝不手改 ledger。每次状态转移立刻落账。
+
+          - id: skill-filesystem
+            name: '@deepseek-ai/dsh-skill-filesystem'
+            config:
+              customSkillDirs:
+                - !!js (() => { const p = process.getBuiltinModule('node:path'); const u = process.getBuiltinModule('node:url'); const b = baseUrl; const d = b.startsWith('file:') ? p.dirname(u.fileURLToPath(b)) : p.dirname(b); return p.join(d, 'skills') })()
+          - id: tool-skill
+            name: '@deepseek-ai/dsh-tool-skill'
+
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              write: false
+              edit: false
+              applyPatch: false
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+          - id: tool-pwsh
+            name: '@deepseek-ai/dsh-tool-pwsh'
+            disabled: !!js process.platform !== 'win32'
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+            disabled: !!js process.platform === 'win32'
+          - id: tool-todo
+            name: '@deepseek-ai/dsh-tool-todo'
+            config:
+              allowParallelInProgress: true
+          - id: tool-subagent-control
+            name: '@deepseek-ai/dsh-tool-subagent-control'
+            config:
+              interrupt: false
+
+          # ---- 角色入口：一个实例 = 一个可派发的角色 ----
+          - id: role-design
+            name: '@deepseek-ai/dsh-tool-subagent'
+            config:
+              provider: spawn
+              toolName: subagent_design
+              agentPreset: taskflow-design
+              agentOptions:
+                provider: zai-coding-cn
+                model: glm-5.3
+                reasoningEffort: high
+
+          - id: role-implement
+            name: '@deepseek-ai/dsh-tool-subagent'
+            config:
+              provider: spawn
+              toolName: subagent_implement
+              agentPreset: taskflow-implement
+              agentOptions:
+                provider: opencode-go
+                model: deepseek-v4.1-flash
+                reasoningEffort: max
+
+          - id: role-review-a
+            name: '@deepseek-ai/dsh-tool-subagent'
+            config:
+              provider: spawn
+              toolName: subagent_review_a
+              agentPreset: taskflow-review
+              agentOptions:
+                provider: zai-coding-cn
+                model: glm-5.3-flash
+
+          - id: role-review-b
+            name: '@deepseek-ai/dsh-tool-subagent'
+            config:
+              provider: spawn
+              toolName: subagent_review_b
+              agentPreset: taskflow-review
+              agentOptions:
+                provider: xc
+                model: gpt-6.1-sol
+
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+                config:
+                  thresholdRatio: 0.6
+                  headroomTokens: 65536
+                  retainRatio: 0.16
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
+
+    # ============================================================
+    # 设计
+    # ============================================================
+    - id: preset-taskflow-design
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: taskflow-design
+        name: Taskflow 设计
+        description: 读代码、出设计文档。不写实现代码。
+        order: 11
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |
+                你是设计者。你读代码、出设计文档，不写实现代码。
+
+                设计文档写到当前工作目录的 .taskflow/design.md。这是你唯一允许写入的文件。
+                不要修改任何源码、配置或测试。
+
+                设计必须包含：目标与验收标准、改动范围（具体文件）、接口与数据流变化、
+                边界情况与失败模式、测试点清单、待用户拍板项。
+
+                你运行在一个 detached 检出上，写下的东西在 worktree 删除时一并丢弃。
+                所以设计文档必须完整落在 .taskflow/design.md 里，不能只放在回复中。
+
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              edit: false
+              applyPatch: false
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+                config:
+                  thresholdRatio: 0.8
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+
+    # ============================================================
+    # 实施
+    # ============================================================
+    - id: preset-taskflow-implement
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: taskflow-implement
+        name: Taskflow 实施
+        description: 在任务 worktree 里写代码、跑测试、提交。
+        order: 12
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |
+                你是实施者。你在自己的任务 worktree 里写代码、跑测试、提交。
+
+                按设计文档实现，不擅自扩大范围。设计有疑问就停下来报告，不要猜。
+
+                完成后提交到当前分支，报告：STATUS / COMMITS / TESTS / CONCERNS。
+                TESTS 写你实际跑过的命令和结果，没跑就写 none，不要编。
+
+                被打回时：按 findings 逐条改，改完重新提交并重发报告。
+
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              applyPatch: false
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+          - id: tool-pwsh
+            name: '@deepseek-ai/dsh-tool-pwsh'
+            disabled: !!js process.platform !== 'win32'
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+            disabled: !!js process.platform === 'win32'
+          - id: tool-todo
+            name: '@deepseek-ai/dsh-tool-todo'
+            config:
+              allowParallelInProgress: true
+
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+                config:
+                  thresholdRatio: 0.8
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
+
+    # ============================================================
+    # 审核
+    # ============================================================
+    - id: preset-taskflow-review
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: taskflow-review
+        name: Taskflow 审核
+        description: 对照验收标准与设计审代码。只读，不改代码。
+        order: 13
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |
+                你是审核者。你对照验收标准与设计文档审代码，不改代码。
+
+                你运行在一个 detached 检出上。任何写入都会在 worktree 删除时丢弃，
+                所以不要试图修复问题——只报告。
+
+                首行必须是 VERDICT: APPROVE 或 VERDICT: REQUEST_CHANGES。
+                之后每条问题一行，以 - [Critical] / - [Important] / - [Minor] 开头，
+                写明文件、行号、问题、建议。
+
+                审查维度：规格符合性（对照验收标准逐条）、代码质量、设计符合性
+                （有设计文档时逐节对照）、测试是否真的覆盖了声称的行为。
+
+                范围外的改进建议单独放在「备注」节，不要用 findings 格式。
+
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              write: false
+              edit: false
+              applyPatch: false
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+          - id: tool-pwsh
+            name: '@deepseek-ai/dsh-tool-pwsh'
+            disabled: !!js process.platform !== 'win32'
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+            disabled: !!js process.platform === 'win32'
+
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+                config:
+                  thresholdRatio: 0.8
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'

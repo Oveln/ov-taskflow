@@ -1,0 +1,12 @@
+{
+  "name": "ov-taskflow",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Multi-task parallel development orchestration: design -> confirm -> implement <-> review -> instance -> merge",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}
