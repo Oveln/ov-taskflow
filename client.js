@@ -121,7 +121,7 @@ window.__ModuleLoader__.load({
               style: styles.select,
               value: value.reasoningEffort,
               disabled: disabled || efforts.length === 0,
-              onChange: (event) => set('reasoningEffort', event.target.value),
+              onChange: (event) => onChange(role.key, { ...value, reasoningEffort: event.target.value }),
             },
               h('option', { value: '' }, efforts.length === 0 ? '（该模型无此项）' : '（模型默认）'),
               efforts.map((effort) => h('option', { key: effort.id, value: effort.id }, effort.name || effort.id)),
