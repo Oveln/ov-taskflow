@@ -61,7 +61,29 @@ window.__ModuleLoader__.load({
       const modelEntry = models.find((model) => model.id === value.model)
       const efforts = modelEntry?.reasoning?.efforts ?? []
 
-      const set = (field, next) => onChange(role.key, { ...value, [field]: next })
+      /**
+       * Switch provider and drop the two fields it invalidates.
+       *
+       * A model id is only meaningful inside its provider, and an effort id is
+       * only meaningful inside its model. Keeping either across a switch would
+       * store a route the Host cannot resolve: the select would render blank
+       * (no matching option) while the saved config still held the stale id,
+       * and the next dispatch would fail at `llm.resolveCallConfig`.
+       */
+      const changeProvider = (next) => onChange(role.key, { provider: next, model: '', reasoningEffort: '' })
+
+      /**
+       * Switch model and drop an effort the new model does not offer.
+       *
+       * The effort list is per model (`reasoning.efforts`), so carrying an id
+       * across a model switch can leave an unsupported effort selected — the
+       * exact failure `UNSUPPORTED_REASONING_EFFORT` reports at dispatch time.
+       */
+      const changeModel = (next) => {
+        const nextEfforts = models.find((model) => model.id === next)?.reasoning?.efforts ?? []
+        const keepEffort = nextEfforts.some((effort) => effort.id === value.reasoningEffort)
+        onChange(role.key, { ...value, model: next, reasoningEffort: keepEffort ? value.reasoningEffort : '' })
+      }
 
       return h('div', { style: styles.card },
         h('div', { style: styles.cardHead },
@@ -75,10 +97,7 @@ window.__ModuleLoader__.load({
               style: styles.select,
               value: value.provider,
               disabled,
-              onChange: (event) => {
-                // Switching provider invalidates the model and effort below it.
-                set('provider', event.target.value)
-              },
+              onChange: (event) => changeProvider(event.target.value),
             },
               h('option', { value: '' }, '（未设置）'),
               groups.map((group) => h('option', { key: group.id, value: group.id }, group.name || group.id)),
@@ -90,7 +109,7 @@ window.__ModuleLoader__.load({
               style: styles.select,
               value: value.model,
               disabled: disabled || value.provider === '',
-              onChange: (event) => set('model', event.target.value),
+              onChange: (event) => changeModel(event.target.value),
             },
               h('option', { value: '' }, '（未设置）'),
               models.map((model) => h('option', { key: model.id, value: model.id }, model.name || model.id)),
@@ -115,7 +134,7 @@ window.__ModuleLoader__.load({
     /** The Settings page: four role rows plus a short explanation of when a save applies. */
     function TaskflowRolesSection(props) {
       const ctx = props.ctx
-      const [state, setState] = React.useState({ status: 'loading', error: null, catalog: null, form: null })
+      const [state, setState] = React.useState({ status: 'loading', error: null, catalog: null, catalogError: null, form: null })
       const [saving, setSaving] = React.useState(false)
       const [notice, setNotice] = React.useState(null)
 
@@ -139,13 +158,17 @@ window.__ModuleLoader__.load({
           }
 
           let catalog = null
+          let catalogError = null
           try {
             const response = await remote.session.modelCatalog()
             if (response?.ok) catalog = response.value
+            else catalogError = response?.error?.message ?? '模型目录请求被拒绝'
           } catch (error) {
             // A missing catalog is not fatal: the page still shows the saved
-            // values, it just cannot offer a picker.
+            // values, it just cannot offer a picker. Only the message is kept —
+            // a stack trace in a settings row is noise, not a diagnosis.
             catalog = null
+            catalogError = String(error?.message ?? error)
           }
 
           const form = configForms.get(NS)
@@ -157,7 +180,7 @@ window.__ModuleLoader__.load({
           const sync = () => {
             if (!live) return
             const snapshot = form.getSnapshot()
-            setState({ status: 'ready', error: null, catalog, form, snapshot })
+            setState({ status: 'ready', error: null, catalog, catalogError, form, snapshot })
           }
           sync()
           disposers.push(form.subscribe(sync))
@@ -216,13 +239,22 @@ window.__ModuleLoader__.load({
         })),
         notice === null ? null : h('p', { style: notice.kind === 'ok' ? styles.ok : styles.error }, notice.text),
         state.catalog === null
-          ? h('p', { style: styles.status }, '模型目录不可用，只能显示已保存的值。')
+          ? h('p', { style: styles.status },
+            '模型目录不可用，只能显示已保存的值。'
+            + (state.catalogError === null || state.catalogError === undefined ? '' : `（${state.catalogError}）`))
           : null,
       )
     }
 
     return {
-      inject: ['slots'],
+      // `remote.session` is a nested service path, and cordis gates a nested
+      // read on the *declaration*, not on `ctx.get`: reading `remote.session`
+      // from a plugin that only declared `remote` throws
+      // `cannot get property "remote.session" without inject`
+      // (`cordis/lib/index.js:1257`). The shipped settings pages declare the
+      // same pair (`dsh-client-ui-settings-subagent`: `['slots','locale',
+      // 'remote','remote.session','configForms']`), so this mirrors them.
+      inject: ['slots', 'remote', 'remote.session', 'configForms'],
       apply(ctx) {
         // The section component receives the client context as a prop so it can
         // reach `configForms` and `remote` without a global.
