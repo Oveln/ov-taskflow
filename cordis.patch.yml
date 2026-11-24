@@ -1,13 +1,47 @@
 # ov-taskflow bundle patch
 #
-# 四个角色 preset。协调者通过多个 tool-subagent 实例派发角色，
-# 每个实例的 agentOptions 钉死该角色的模型与推理强度。
+# 四个角色 preset + 一行顶层角色模型设置。
 #
-# 改模型：改对应 role-* 的 agentOptions
-# 加审核线：复制 role-review-b 段，改 id / toolName / agentOptions
+# 改角色模型：**不要改这个文件**。用 Settings → Taskflow 角色 页面改，
+#   保存即对当前会话的下一次派发生效。这里的 config 只是出厂默认值。
+# 加审核线：复制 role-review-b 的默认值 + lib/roles.js 里的 ROLES/ROLE_PRESETS/
+#   ROLE_TOOLS 三张表各加一项。
 # 改 compact 阈值：改对应 preset 里 compaction-basic 的 thresholdRatio
 
 - insert:
+    # ============================================================
+    # 角色模型设置（顶层行）
+    # ============================================================
+    # 这一行**必须**是顶层行：settings 服务只给 configEditor.entries() 看得见的
+    # 行出表单，而 entries() 只返回父树是根 include 的行。四个 role-* 原本嵌在
+    # preset-taskflow-lead 里，settings 永远看不见它们。
+    #
+    # 它同时注册四个 subagent_* 工具（取代 preset 里的 tool-subagent 行），
+    # 在 execute() 里读**当前**配置 —— 这是「改完对当前会话下一次派发生效」的
+    # 唯一实现方式：tool-subagent 读的是挂载时捕获的闭包。
+    #
+    # 工具用 when: 限定只对协调者 preset 可见，否则设计/实施/审核 agent 也会
+    # 拿到派发能力。
+    - id: taskflow-roles
+      name: ov-taskflow
+      config:
+        design:
+          provider: zai-coding-cn
+          model: glm-5.3
+          reasoningEffort: high
+        implement:
+          provider: opencode-go
+          model: deepseek-v4.1-flash
+          reasoningEffort: max
+        review-a:
+          provider: zai-coding-cn
+          model: glm-5.3-flash
+          reasoningEffort: ''
+        review-b:
+          provider: xc
+          model: gpt-6.1-sol
+          reasoningEffort: ''
+
     # ============================================================
     # 协调者
     # ============================================================
@@ -75,48 +109,10 @@
             config:
               interrupt: false
 
-          # ---- 角色入口：一个实例 = 一个可派发的角色 ----
-          - id: role-design
-            name: '@deepseek-ai/dsh-tool-subagent'
-            config:
-              provider: spawn
-              toolName: subagent_design
-              agentPreset: taskflow-design
-              agentOptions:
-                provider: zai-coding-cn
-                model: glm-5.3
-                reasoningEffort: high
-
-          - id: role-implement
-            name: '@deepseek-ai/dsh-tool-subagent'
-            config:
-              provider: spawn
-              toolName: subagent_implement
-              agentPreset: taskflow-implement
-              agentOptions:
-                provider: opencode-go
-                model: deepseek-v4.1-flash
-                reasoningEffort: max
-
-          - id: role-review-a
-            name: '@deepseek-ai/dsh-tool-subagent'
-            config:
-              provider: spawn
-              toolName: subagent_review_a
-              agentPreset: taskflow-review
-              agentOptions:
-                provider: zai-coding-cn
-                model: glm-5.3-flash
-
-          - id: role-review-b
-            name: '@deepseek-ai/dsh-tool-subagent'
-            config:
-              provider: spawn
-              toolName: subagent_review_b
-              agentPreset: taskflow-review
-              agentOptions:
-                provider: xc
-                model: gpt-6.1-sol
+          # ---- 角色入口 ----
+          # 四个 subagent_* 工具由顶层 taskflow-roles 行注册（见文件开头），
+          # 不在这里挂 tool-subagent：那样 agentOptions 会被闭包钉死，
+          # 设置页改了也不生效。工具名不变，skill 里的引用照旧。
 
           - id: compaction
             name: cordis:group

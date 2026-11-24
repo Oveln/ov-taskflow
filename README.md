@@ -26,7 +26,9 @@ todo → design → design-review → implement ⇄ review → ci → ready → 
 | `taskflow-implement` | 实施 | `opencode-go / deepseek-v4.1-flash` | 全量 |
 | `taskflow-review` | 审核 | `zai-coding-cn / glm-5.3-flash` + `xc / gpt-6.1-sol` | 无 |
 
-审核默认挂两条线，模型不同。加第三条 = 复制一段 YAML。
+审核默认挂两条线，模型不同。加第三条见「改配置」。
+
+上表的模型是**出厂默认值**，实际生效值以 Settings → Taskflow 角色 为准。
 
 ## 安装
 
@@ -52,18 +54,17 @@ taskflow task add --title "登录重试"
 
 ## 改配置
 
-**改角色模型** — 编辑 `cordis.patch.yml` 里对应 `role-*` 的 `agentOptions`，重装 bundle。
+**改角色模型** — 打开 **Settings → Taskflow 角色**，四行角色各选 provider / model / 推理强度。
 
-```yaml
-- id: role-implement
-  config:
-    agentOptions:
-      provider: opencode-go
-      model: deepseek-v4.1-flash
-      reasoningEffort: max
-```
+保存即对**当前会话的下一次派发**生效，不需要新建会话、不需要重装 bundle、不需要重启。
 
-**加审核线** — 复制 `role-review-b` 整段，改 `id`、`toolName`、`agentOptions`。
+原理：四个 `subagent_*` 工具由顶层 `taskflow-roles` 行注册，`execute()` 里读**当前**配置；
+四个角色字段都是 `.volatile()`，所以保存走 Loader 的 volatile 通道原地更新引用，不重挂插件。
+
+`cordis.patch.yml` 里 `taskflow-roles` 的 `config` 只是**出厂默认值**，页面保存后会被 profile patch 覆盖。
+
+**加审核线** — 改三处：`lib/roles.js` 的 `ROLES` / `ROLE_PRESETS` / `ROLE_TOOLS` 三张表各加一项，
+`lib/config.js` 加一个 `.volatile()` 字段，`client.js` 的 `ROLES` 加一行显示。
 
 **改 compact 阈值** — 编辑对应 preset 里 `compaction-basic` 的 `thresholdRatio`（默认协调者 0.6，其他 0.8）。
 
@@ -84,7 +85,10 @@ taskflow task add --title "登录重试"
 ```
 ov-taskflow/
   package.json
-  cordis.patch.yml                  # 4 个 preset
+  cordis.patch.yml                  # 顶层 taskflow-roles 行 + 4 个 preset
+  lib/config.js                     # 角色模型 Config schema（四个 .volatile() 字段）
+  lib/roles.js                      # Host 半边：注册四个 subagent_* 工具
+  client.js                         # Client 半边：Settings → Taskflow 角色 页面
   scripts/taskflow.mjs              # 状态机 + ledger + 后端
   skills/taskflow/
     SKILL.md                        # 流程手册
@@ -106,3 +110,4 @@ ov-taskflow/
 - `forgejo` / `github` 后端的 `verify` 和 `merge` 未实现，调用返回退出码 1
 - 协调者的模型不能在 preset 里钉死，建 session 时选
 - worktree 之间不共享构建缓存，协调者需在派发时把策略写进任务书
+- 角色模型只暴露 provider / model / reasoningEffort 三项，`maxTokens` 与 compact 阈值仍要改 YAML
