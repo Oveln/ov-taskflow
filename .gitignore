@@ -1,0 +1,23 @@
+# dependencies
+node_modules/
+.pnpm-store/
+
+# build output
+dist/
+*.tsbuildinfo
+
+# local project memory (kept local by default; `git add -f` to commit)
+.dsh-project-memory/
+
+# taskflow runtime state
+.taskflow/
+
+# logs & temp
+*.log
+tmp/
+.tmp/
+
+# OS junk
+Thumbs.db
+Desktop.ini
+.DS_Store
