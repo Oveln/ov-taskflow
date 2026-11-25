@@ -54,3 +54,61 @@ test('structurally corrupt ledgers are rejected at read and never committed', t 
   assert.throws(() => flow.create({ title: 'z' }), 'numeric pr is not a valid v2 PR structure')
   assert.equal(git('rev-parse', 'refs/heads/taskflow-ledger'), numericPr)
 })
+
+// A complete, legally published task produced by the real domain — the structure every layer of
+// downstream reads consumes, and therefore the structure validation must cover.
+function publishedLedger(t) {
+  const f = fixture(t), flow = new Taskflow(f.root)
+  flow.create({ title: '完整', acceptance: ['ok'], requiredChecks: ['test'] })
+  f.git('checkout', '-b', 'task/full')
+  const head = f.commit('full\n')
+  flow.publish(1, { branch: 'task/full', base: f.base, head, reviewers: [{ id: 'a' }] })
+  flow.review(1, { revision: 1, head, reviewerId: 'a', verdict: 'REQUEST_CHANGES', findings: [{ severity: 'Important', body: '问题', evidence: '证据', path: 'hello.txt', line: 1 }] })
+  flow.finding(1, { revision: 1, findingId: 'r1-a-1', action: 'fixed', body: '修复' })
+  flow.check(1, { revision: 1, head, name: 'test', command: 'node --test', exitCode: 0, output: 'ok' })
+  return { f, flow, head, raw: () => JSON.parse(f.git('cat-file', '-p', 'refs/heads/taskflow-ledger:ledger.json')) }
+}
+
+test('nested v2 corruption in revisions/findings/reviewers/reviews/checks/task fields is refused with the ref untouched', t => {
+  const revision = d => d.tasks[0].pr.revisions[0]
+  const cases = [
+    ['findings null', d => { revision(d).findings = null }],
+    ['reviewers element missing id', d => { revision(d).reviewers = [{ name: '无id' }] }],
+    ['reviewers not array', d => { revision(d).reviewers = 'a' }],
+    ['reviews bad verdict', d => { revision(d).reviews = [{ reviewerId: 'a', verdict: 'MAYBE' }] }],
+    ['checks element missing name', d => { revision(d).checks = [{ command: 'x', exitCode: 0 }] }],
+    ['checks fabricated exitCode type', d => { revision(d).checks = [{ name: 'test', command: 'x', exitCode: 'green' }] }],
+    ['revision head not a commit sha', d => { revision(d).head = 'not-a-commit' }],
+    ['revision requirementsVersion null', d => { revision(d).requirementsVersion = null }],
+    ['task acceptance null', d => { d.tasks[0].acceptance = null }],
+    ['task requirementsVersion null', d => { d.tasks[0].requirementsVersion = null }],
+    ['task bindings array', d => { d.tasks[0].bindings = [] }],
+    ['task timeline string', d => { d.tasks[0].timeline = 'gone' }],
+    ['task dependsOn non-integer', d => { d.tasks[0].dependsOn = ['x'] }],
+    ['task requiredChecks element non-string', d => { d.tasks[0].requiredChecks = [7] }],
+  ]
+  for (const [label, damage] of cases) {
+    const { f, raw } = publishedLedger(t)
+    const valid = raw(), corrupted = structuredClone(valid)
+    damage(corrupted)
+    const seed = f.seedLedger(corrupted)
+    const flow = new Taskflow(f.root)
+    assert.throws(() => flow.list(), /损坏/, `list must refuse: ${label}`)
+    assert.throws(() => flow.create({ title: '不应写入' }), `mutation must refuse: ${label}`)
+    assert.equal(f.git('rev-parse', 'refs/heads/taskflow-ledger'), seed, `ref must stay: ${label}`)
+  }
+})
+
+test('pending check records are valid v2 and never count as passing readiness', t => {
+  const { f, flow, head, raw } = publishedLedger(t)
+  const attempt = flow.checkAttempt(1, { revision: 1, head, name: 'test', command: 'node --test' })
+  const stored = attempt.pr.revisions[0].checks.find(c => c.name === 'test')
+  assert.equal(stored.exitCode, null)
+  assert.equal(stored.state, 'pending')
+  assert.notEqual(flow.get(1).status, 'ready', 'pending must not satisfy the required check')
+  const persisted = raw()
+  assert.equal(persisted.tasks[0].pr.revisions[0].checks.find(c => c.name === 'test').state, 'pending')
+  const reopened = new Taskflow(f.root).list()[0]
+  assert.equal(reopened.pr.revisions[0].checks.find(c => c.name === 'test').exitCode, null, 'pending format survives the strict v2 schema')
+  assert.notEqual(reopened.status, 'ready')
+})

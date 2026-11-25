@@ -1,11 +1,23 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { writeFileSync, existsSync, readFileSync } from 'node:fs'
+import { writeFileSync, existsSync, readFileSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { fixture } from './helpers.mjs'
 import { Taskflow } from '../lib/taskflow.js'
 let runCheck
 try { ({ runCheck } = await import('../lib/checks.js')) } catch {}
+
+// Approved single-reviewer revision with one green required check: the exact state a re-check must not keep.
+function readySetup(t, title) {
+  const f = fixture(t), flow = new Taskflow(f.root)
+  flow.create({ title, requiredChecks: ['test'] })
+  f.git('checkout', '-b', 'task/x')
+  const head = f.commit('x\n')
+  flow.publish(1, { branch: 'task/x', base: f.base, head, reviewers: [{ id: 'a' }] })
+  flow.review(1, { revision: 1, head, reviewerId: 'a', verdict: 'APPROVE', findings: [] })
+  return { f, flow, head }
+}
+const pass = (flow, id = 1) => runCheck(flow, id, { name: 'test', argv: [process.execPath, '-e', 'process.exit(0)'] })
 
 test('checks run from the published clean commit, not uncommitted worktree', async t => {
   const f = fixture(t), flow = new Taskflow(f.root)
@@ -57,6 +69,47 @@ test('check spawn failures are recorded as the latest attempt and unmask stale g
   assert.notEqual(check.exitCode, 0, 'failed start must not keep the previous green exit code')
   assert.match(check.output, /未能启动|ENOENT|spawn/)
   assert.notEqual(flow.get(1).status, 'ready', 'latest attempt decides the check state')
+})
+
+test('a re-check unsets readiness from the very start through a pending record', async t => {
+  const { f, flow, head } = readySetup(t, '待重检')
+  await pass(flow)
+  assert.equal(flow.get(1).status, 'ready')
+  // Probe runs inside the clean checkout while the re-check is in flight: the ledger must already
+  // show the pending attempt, not the previous green result.
+  const probe = `const {execFileSync}=require('child_process');const raw=execFileSync('git',['cat-file','-p','refs/heads/taskflow-ledger:ledger.json'],{encoding:'utf8'});const c=JSON.parse(raw).tasks[0].pr.revisions[0].checks.find(c=>c.name==='test');if(!(c&&c.state==='pending'&&c.exitCode===null))process.exit(9)`
+  const result = await runCheck(flow, 1, { name: 'test', argv: [process.execPath, '-e', probe] })
+  assert.equal(result.pr.revisions[0].checks.at(-1).exitCode, 0, 'probe exit 9 means the stale green was still visible during the run')
+  const task = flow.get(1)
+  const check = task.pr.revisions[0].checks.at(-1)
+  assert.equal(check.state, undefined, 'pending is replaced by the real result')
+  assert.equal(check.exitCode, 0)
+  assert.ok(task.timeline.some(e => e.kind === 'check_attempt'), head)
+})
+
+test('preparation failures (post-checkout hook exit 23) are recorded as non-pass results', async t => {
+  const { f, flow } = readySetup(t, '准备失败')
+  await pass(flow)
+  assert.equal(flow.get(1).status, 'ready')
+  const hooks = join(f.root, 'hooks-dir'); mkdirSync(hooks)
+  writeFileSync(join(hooks, 'post-checkout'), '#!/bin/sh\nexit 23\n')
+  f.git('config', 'core.hooksPath', hooks)
+  const result = await runCheck(flow, 1, { name: 'test', argv: [process.execPath, '-e', 'process.exit(0)'] })
+  const check = result.pr.revisions[0].checks.at(-1)
+  assert.equal(check.exitCode, 23, 'the real preparation exit code must be recorded')
+  assert.match(check.output, /准备失败|23/)
+  assert.notEqual(flow.get(1).status, 'ready', 'a failed preparation must unmask the previous green')
+})
+
+test('synchronous spawn failures are recorded like asynchronous ones', async t => {
+  const { flow } = readySetup(t, '同步错误')
+  await pass(flow)
+  assert.equal(flow.get(1).status, 'ready')
+  const result = await runCheck(flow, 1, { name: 'test', argv: [''] })
+  const check = result.pr.revisions[0].checks.at(-1)
+  assert.equal(check.exitCode, 127)
+  assert.match(check.output, /未能启动/)
+  assert.notEqual(flow.get(1).status, 'ready')
 })
 
 test('artifact copies and git revision refs survive worktree/branch cleanup and gc', t => {
