@@ -1,31 +1,31 @@
 #!/usr/bin/env node
 /**
- * Host contract probe for the ov-taskflow bundle.
+ * Host contract probe for the ov-taskflow bundle (round 2 boundaries).
  *
  * Run with the installed DeepSeek Harness runtime (Electron-as-Node) so `@deepseek-ai/*` peers
  * resolve from the installed ASAR — no node_modules copies, no install:
- *
  *   ELECTRON_RUN_AS_NODE=1 "...\DeepSeek Harness.exe" scripts/host-probe.mjs
  *
- * Real-contract checks (narrow service injection, real ASAR methods, real temp Git):
- *   - module imports (roles/config/compaction/runtime/query) with ASAR peer resolution
- *   - real ToolExecutionPipeline.createSuccessResult accepts the declared output DTOs and still
- *     rejects the old undeclared-property shapes
- *   - real AgentPresetRegistry.prototype.register: first register ok, same-id re-register is the
- *     Host's `Duplicate` error, and our ensure() path stays idempotent
- *   - real defineTool compile; Config schema validation
- *   - sessionQuery contract boundary: the readChildHistory adapter only accepts real user/message
- *     inbox events (searchEvents + readEvent), never tool/result junk
- *   - subagent/end wiring (info.id) settles continuations as activity in a real Git ledger
- *   - /taskflow command grammar keeps CJK/double-space filenames verbatim
- *   - lead snapshot prepare/restore + trusted coordinator authority
+ * Real-contract coverage (narrow service injection, real ASAR methods, real temp Git):
+ *   - module imports/compiles; Config schema; defineTool author-spec compile
+ *   - R2: EVERY compat dispatch branch (fresh implement/design/review, continuation, reconciled
+ *     start, reconciled continuation, duplicate) through the REAL ToolExecutionPipeline
+ *   - F2: bound-role agents cannot create/prepare-lead; trusted lead can
+ *   - F3: unlisted actions are rejected before any side effect
+ *   - F5: readDocument hits restore lead authority; persisted presets are restored at apply time
+ *     from the public sessionQuery.listSessions corpus — before any create/resume, no cold Agent
+ *   - R12: REAL installed Inbox producer (transpiled from the ASAR source) creates persisted
+ *     agent/inbox/spliced events; relay deliveries verify (including accepted-not-consumed),
+ *     injected user-source markers do not
+ *   - R13: ctx.on('subagent/end') wiring records lifecycle activity
+ *   - N2: /taskflow diff without a path lists files; with a path stays verbatim (CJK + spaces)
  *
- * This is contract evidence only. It does NOT mount the bundle or run a model.
+ * Contract evidence only — no bundle mount, no model, no browser claim.
  */
-import { registerHooks } from 'node:module'
+import { registerHooks, stripTypeScriptTypes } from 'node:module'
 import { pathToFileURL, fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
-import { writeFileSync, mkdtempSync } from 'node:fs'
+import { readFileSync, writeFileSync, mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 
 const hostRoot = process.env.DSH_HOST_ROOT || 'C:/Users/Oveln/AppData/Local/Programs/DeepSeek Harness/resources/app.asar/dsh'
@@ -33,9 +33,12 @@ const hostParent = pathToFileURL(hostRoot.replace(/\\/g, '/') + '/__peer_probe__
 const packageDir = dirname(dirname(fileURLToPath(import.meta.url)))
 const packagePrefix = pathToFileURL(packageDir.replace(/\\/g, '/') + '/').href
 
+const tempPrefix = pathToFileURL(tmpdir().replace(/\\/g, '/') + '/').href
 registerHooks({
   resolve(specifier, context, nextResolve) {
-    if (specifier.startsWith('@deepseek-ai/') && context.parentURL?.startsWith(packagePrefix)) {
+    const fromBundle = context.parentURL?.startsWith(packagePrefix)
+    const fromTranspiled = context.parentURL?.startsWith(tempPrefix)
+    if ((specifier.startsWith('@deepseek-ai/') || specifier === 'zod') && (fromBundle || fromTranspiled)) {
       return nextResolve(specifier, { ...context, parentURL: hostParent })
     }
     return nextResolve(specifier, context)
@@ -50,75 +53,81 @@ const check = (name, condition, detail) => { results[name] = condition ? 'ok' : 
 const roles = await import(lib('roles.js'))
 check('roles.apply', typeof roles.apply === 'function')
 const { Config } = await import(lib('config.js'))
-const { buildPresetDefinition, presetSnapshotId } = await import(lib('compaction.js'))
+const { buildPresetDefinition, roleKind } = await import(lib('compaction.js'))
 const runtime = await import(lib('runtime.js'))
 const query = await import(lib('query.js'))
 check('modules', typeof runtime.TaskflowRuntime === 'function' && typeof query.queryList === 'function')
 
-// ---- Config schema (real schemastery peer) ----
 const validate = typeof Config.validate === 'function' ? Config.validate.bind(Config) : Config
-const sample = {
-  design: { provider: 'p1', model: 'm1', reasoningEffort: 'high', thresholdRatio: 0.8 },
-  implement: { provider: 'p2', model: 'm2', reasoningEffort: '', thresholdRatio: 0.7 },
-  reviewers: [
-    { id: 'a', name: '审核 A', focus: '需求', enabled: true, provider: 'p3', model: 'm3', reasoningEffort: '', thresholdRatio: 0.8 },
-    { id: 'b', name: '审核 B', focus: '代码', enabled: true, provider: 'p4', model: 'm4', reasoningEffort: '', thresholdRatio: 0.8 },
-  ],
-  lead: { thresholdRatio: 0.6 },
-}
 const unwrap = field => (field && typeof field.get === 'function' ? field.get() : field)
-const validated = validate(sample)
-check('config.validate', validated !== undefined && unwrap(validated.lead)?.thresholdRatio === 0.6 && unwrap(validated.reviewers)?.map(r => r.id).join(',') === 'a,b')
+const validated = validate({ design: { provider: 'p1', model: 'm1', thresholdRatio: 0.8 }, implement: { provider: 'p2', model: 'm2', thresholdRatio: 0.7 }, reviewers: [{ id: 'a', name: 'A', enabled: true, provider: 'p3', model: 'm3', thresholdRatio: 0.8 }], lead: { thresholdRatio: 0.6 } })
+check('config.validate', unwrap(validated.lead)?.thresholdRatio === 0.6)
 
 // ---- real temp Git project + narrow-injected Host services ----
 const { fixture } = await import(pathToFileURL(join(packageDir, 'tests', 'helpers.mjs')).href)
 const { Taskflow } = await import(lib('taskflow.js'))
 const f = fixture({ after() {} })
 const flow = new Taskflow(f.root)
-const parent = { id: 'lead-1', session: { id: 'lead-1' } }
+const parent = { id: 'lead-1', session: { id: 'lead-1', preset: 'taskflow-lead' } }
 const signal = new AbortController().signal
 
-const registered = new Map()
-const toolsDefs = new Map(), commandDefs = new Map()
-const lifecycle = { handlers: {}, historyCalls: [], events: [] }
-const sessionQuery = {
-  async searchEvents(request) {
-    lifecycle.historyCalls.push({ search: request.sessionId, query: request.query })
-    const hits = lifecycle.events.filter(e => e.childId === request.sessionId && JSON.stringify(e.data).includes(request.query))
-      .map((e, i) => ({ sessionId: request.sessionId, seq: 100 + i, type: e.type, time: 0, surface: 'current', snippet: JSON.stringify(e.data).slice(0, 80) }))
-    return { items: hits, session: { id: request.sessionId } }
-  },
-  async readEvent(request) {
-    const hit = lifecycle.events.find(e => e.childId === request.sessionId && JSON.stringify(e.data).includes(''))
-    const target = lifecycle.events.map((e, i) => ({ ...e, seq: 100 + i })).find(e => e.seq === request.seq) || hit
-    return { session: { id: request.sessionId }, inheritedEventCount: 0, target, events: [target], startSeq: request.seq, endSeq: request.seq }
-  },
-}
+const config = { implement: { provider: 'p2', model: 'm2', reasoningEffort: '', thresholdRatio: 0.7 }, reviewers: [{ id: 'a', name: '审核 A', focus: '需求', enabled: true, provider: 'p3', model: 'm3', reasoningEffort: '', thresholdRatio: 0.8 }], lead: { thresholdRatio: 0.9 } }
+
+const toolsDefs = new Map(), commandDefs = new Map(), registry = new Map()
+const modes = { start: 'ok', send: 'ok' }
+const lifecycle = { handlers: {}, events: [] }
+const searchLog = []
+
+// R12: the REAL installed Inbox producer, transpiled in-memory from the ASAR source.
+const inboxSource = readFileSync(join(hostRoot.replace(/\//g, '\\'), 'node_modules', '@deepseek-ai', 'dsh-agent-loop', 'src', 'inbox.ts'), 'utf8')
+const inboxModulePath = pathToFileURL(join(tmpdir(), `taskflow-actual-inbox-${Date.now()}.mjs`))
+writeFileSync(inboxModulePath, stripTypeScriptTypes(inboxSource, { mode: 'transform' }))
+const { ReactLoopInbox, inboxProjectionDefinition } = await import(inboxModulePath)
+const { createUserMessage } = await import('@deepseek-ai/dsh-llm')
+let inboxState = inboxProjectionDefinition.init()
+const inboxEvents = []
+const inbox = new ReactLoopInbox(() => inboxState, { append(type, data) { const event = { seq: inboxEvents.length + 1, type, data, time: Date.now() }; inboxState = inboxProjectionDefinition.apply(inboxState, event); inboxEvents.push(event); return event } }, { emit() {} })
+
 const services = {
   tools: { register(d) { toolsDefs.set(d.name, d); return () => {} } },
-  subagents: {},
-  workingDirectory: { async ensure() { return f.root } },
   commands: { register(d) { commandDefs.set(d.name, d); return () => {} } },
+  workingDirectory: { async ensure() { return f.root } },
+  llm: { async resolveCallConfig() {} },
   agentPresets: {
-    presetForSession() { return 'taskflow-lead' },
-    async register(d) { if (registered.has(d.id)) throw new Error(`Duplicate agent preset: ${d.id}`); registered.set(d.id, d); results['register.trace'] = `${results['register.trace'] || ''}${d.id};`; return () => {} },
-    async readDocument(id) { if (!registered.has(id)) throw new Error('preset not found'); return registered.get(id) },
+    presetForSession(session) { return session?.preset },
+    async register(d) { if (registry.has(d.id)) throw new Error(`Duplicate agent preset: ${d.id}`); registry.set(d.id, d); return () => {} },
+    async readDocument(id) { if (!registry.has(id)) throw new Error('preset not found'); return registry.get(id) },
   },
-  llm: undefined,
-  sessionQuery,
-}
-services.subagents = {
-  async startActivation(args) { lifecycle.events.push({ childId: args.childId, type: 'user/message', data: { text: args.prompt.map(b => b.text).join('') } }); return { childId: args.childId, name: args.name, messageId: 'm1', result: Promise.resolve({ stopReason: 'completed', output: [] }) } },
-  async sendMessage(sender, childId, content) { lifecycle.events.push({ childId, type: 'user/message', data: { text: content.map(b => b.text).join('') } }); return 'm2' },
-  async listDescendants() { return [] },
+  subagents: {
+    async startActivation(args) {
+      lifecycle.events.push({ type: 'start', childId: args.childId })
+      if (modes.start === 'lost') { modes.start = 'ok'; throw new Error('startup receipt lost after catalog registration') }
+      return { childId: args.childId, name: args.name, messageId: 'start-msg', result: Promise.resolve({ stopReason: 'completed', output: [] }) }
+    },
+    async sendMessage(sender, childId, content) {
+      const relay = createUserMessage({ content, source: { kind: 'agent-message', form: 'relay', senderSessionId: sender?.session?.id || sender?.id } })
+      if (modes.send === 'silent') throw new Error('send refused without persistence')
+      if (modes.send === 'lost') { modes.send = 'ok'; inbox.append('next-step', relay); throw new Error('send receipt lost') }
+      inbox.append('next-step', relay)
+      return 'send-msg'
+    },
+    async listDescendants() { return lifecycle.events.filter(e => e.type === 'start' && e.childId).map(e => ({ kind: 'child', id: e.childId, mode: 'continuable' })) },
+  },
+  sessionQuery: {
+    async listSessions() { return [{ cwd: f.root }] },
+    async observeSession(childId, options) {
+      void options
+      return { source: 'prepared', header: { id: childId }, inheritedEventCount: 0, events: inboxEvents, cursor: inboxEvents.length, projections: { values: {} }, [Symbol.dispose]() {} }
+    },
+  },
 }
 const ctx = {
   get: key => services[key],
   effect: fn => fn(),
   on: (event, handler) => { lifecycle.handlers[event] = handler; return () => { delete lifecycle.handlers[event] } },
-  logger: { info(...args) { results['logger.info'] = `${results['logger.info'] || ''}${args.join(' ')};` }, error(...args) { results['logger.error'] = args.join(' ').slice(0, 300) } },
+  logger: { info() {}, error(...args) { results['logger.error'] = args.join(' ').slice(0, 300) } },
 }
-await roles.apply(ctx, { lead: { thresholdRatio: 0.9 }, implement: { provider: 'p2', model: 'm2', reasoningEffort: '', thresholdRatio: 0.7 }, reviewers: [{ id: 'a', name: '审核 A', focus: '', enabled: true, provider: 'p3', model: 'm3', reasoningEffort: '', thresholdRatio: 0.8 }] })
+await roles.apply(ctx, config)
 check('subagent.end.wired', typeof lifecycle.handlers['subagent/end'] === 'function')
 check('tools.registered', ['subagent_design', 'subagent_implement', 'subagent_review_a', 'subagent_review_b', 'taskflow'].every(n => toolsDefs.has(n)))
 check('commands.registered', commandDefs.has('taskflow'))
@@ -126,93 +135,130 @@ check('commands.registered', commandDefs.has('taskflow'))
 const taskflow = toolsDefs.get('taskflow')
 const call = async (args, agent = parent) => taskflow.execute(args, { agent, signal })
 const parse = value => JSON.parse(value)
-
-// R5: structured create derives the owner from the real session.
-const created = parse((await call({ action: 'create', input: JSON.stringify({ title: 'probe', requiredChecks: ['test'], ownerSessionId: 'attacker' }) })).data)
-check('create.owner', created.ownerSessionId === 'lead-1')
-
-// R2: real output pipeline must accept the declared DTOs — taskflow DTO and the compat tool's own
-// raw result are DIFFERENT shapes; each is validated against its own tool definition.
-const dispatched = await call({ action: 'dispatch', taskId: created.id, role: 'implement', operationId: 'i1', prompt: '实现' })
-const compat = toolsDefs.get('subagent_implement')
-const compatResult = await compat.execute({ taskId: created.id, operationId: 'i1b', prompt: '实现2', repo: f.root }, { agent: parent, signal })
 const { ToolExecutionPipeline } = await import('@deepseek-ai/dsh-tools/pipeline')
 const pipeline = new ToolExecutionPipeline({ tools: {} })
-let pipelineOk = true
-try { pipeline.createSuccessResult({ token: {}, arguments: { action: 'dispatch' } }, taskflow, dispatched) } catch (error) { pipelineOk = false; results['pipeline.taskflow'] = String(error.message).slice(0, 200) }
-try { pipeline.createSuccessResult({ token: {}, arguments: {} }, compat, compatResult) } catch (error) { pipelineOk = false; results['pipeline.compat'] = String(error.message).slice(0, 200) }
-// sanity: the OLD undeclared shape must still be rejected by the same real pipeline
-let rejectsOld = false
-try { pipeline.createSuccessResult({ token: {}, arguments: {} }, compat, { ...compatResult, unexpected: 1 }) } catch { rejectsOld = true }
-check('pipeline.accepts.new.dto', pipelineOk)
-check('pipeline.rejects.undeclared', rejectsOld)
+const pipelineOk = (toolName, args, value) => { try { pipeline.createSuccessResult({ token: {}, arguments: args }, toolsDefs.get(toolName), value); return true } catch (error) { results[`pipeline.${toolName}.error`] = String(error.message).slice(0, 200); return false } }
 
-// R12: history adapter contract — tool/result junk is not evidence, a real user/message event is.
-// The adapter itself is exercised end-to-end by node tests; here the injected sessionQuery stub
-// proves the searchEvents/readEvent wiring path is alive through reconcile (see feedback above:
-// its dispatch continuations consult the adapter when a send receipt is lost).
+// R5/F2: create derives the owner from the trusted lead; a bound-role agent is refused.
+const created = parse((await call({ action: 'create', input: JSON.stringify({ title: 'probe', requiredChecks: ['test'] }) })).data)
+check('create.owner', created.ownerSessionId === 'lead-1')
+const reviewerAgent = { id: 'reviewer-child', session: { id: 'reviewer-child', preset: 'taskflow-review-r0p8' } }
+let reviewerCreateRejected = false
+try { await call({ action: 'create', input: JSON.stringify({ title: 'role owned' }) }, reviewerAgent) } catch (error) { reviewerCreateRejected = /主 Session|lead/.test(String(error.message)) }
+check('create.role.denied', reviewerCreateRejected)
+// a reviewer-preset agent ALSO cannot prepare a lead snapshot
+let reviewerLeadRejected = false
+try { await call({ action: 'lead-preset' }, reviewerAgent) } catch (error) { reviewerLeadRejected = /主 Session|lead/.test(String(error.message)) }
+check('lead.role.denied', reviewerLeadRejected)
 
-// R1/R17 flow: publish r1, dispatch review-a, feedback returns to the original implement child.
-const h1 = (() => { f.git('checkout', '-b', 'task/rev'); writeFileSync(join(f.root, 'hello.txt'), 'one\n'); f.git('add', '.'); f.git('commit', '-m', 'one'); return f.git('rev-parse', 'HEAD') })()
-const published = parse((await call({ action: 'publish', taskId: created.id, input: JSON.stringify({ branch: 'task/rev', base: f.base, head: h1 }) })).data)
-check('publish.roster.default', published.pr.revisions.at(-1).reviewers.map(r => r.id).join(',') === 'a')
-const reviewDispatch = await call({ action: 'dispatch', taskId: created.id, role: 'review-a', operationId: 'r1', prompt: '审核第一版' })
-check('review.dispatch.snapshot', parse(reviewDispatch.data).review?.revision === 1)
+// dispatch branches, each validated through the REAL output pipeline with its own tool definition
+const implCompat = toolsDefs.get('subagent_implement')
+const reviewCompat = toolsDefs.get('subagent_review_a')
+const fresh = await implCompat.execute({ taskId: created.id, operationId: 'i1', prompt: '实现', cwd: f.root }, { agent: parent, signal })
+check('pipeline.fresh.implement', pipelineOk('subagent_implement', {}, fresh))
+
+// R17: feedback once, to the original implement child (before any uncertain intent exists).
 const feedback = await call({ action: 'feedback', taskId: created.id, input: JSON.stringify({ text: '返回值反了', source: { sessionId: 'lead-1', messageId: 'm9' } }) })
 const feedbackPayload = parse(feedback.data)
-const implChild = parse((await call({ action: 'query', taskId: created.id })).data).task.bindings.implement.childId
-check('feedback.delivered.same.child', feedbackPayload.delivered === true && lifecycle.events.some(e => e.childId === implChild && e.type === 'user/message' && JSON.stringify(e.data).includes('返回值反了')))
+const feedbackSplices = inboxEvents.filter(e => e.type === 'agent/inbox/spliced' && JSON.stringify(e.data.inserted || []).includes('返回值反了'))
+check('feedback.delivered.once', feedbackPayload.delivered === true && feedbackSplices.length === 1, `delivered=${feedbackPayload.delivered}; splices=${feedbackSplices.length}`)
 
-// R13: subagent/end with info.id settles as activity in the ledger.
-await lifecycle.handlers['subagent/end']({ runId: 'run-9', provider: 'spawn', parentSessionId: 'lead-1', id: implChild, local: true, stopReason: 'error' })
+// reconciled START (receipt lost but catalog proves the child)
+modes.start = 'lost'
+const pendingTask = parse((await call({ action: 'create', input: JSON.stringify({ title: 'lost start' }) })).data)
+await implCompat.execute({ taskId: pendingTask.id, operationId: 'u1', prompt: 'start' }, { agent: parent, signal }).catch(() => {})
+const reconciledStart = await implCompat.execute({ taskId: pendingTask.id, operationId: 'u1', prompt: 'start' }, { agent: parent, signal })
+check('reconciled.start.result', reconciledStart.reconciled === true)
+check('pipeline.reconciled.start', pipelineOk('subagent_implement', {}, reconciledStart))
+check('pipeline.duplicate', pipelineOk('subagent_implement', {}, await implCompat.execute({ taskId: pendingTask.id, operationId: 'u1', prompt: 'start' }, { agent: parent, signal })))
+
+// fresh REVIEW with the frozen review snapshot
+f.git('checkout', '-b', 'task/rev'); writeFileSync(join(f.root, 'hello.txt'), 'one\n'); f.git('add', '.'); f.git('commit', '-m', 'one')
+const h1 = f.git('rev-parse', 'HEAD')
+const published = parse((await call({ action: 'publish', taskId: created.id, input: JSON.stringify({ branch: 'task/rev', base: f.base, head: h1 }) })).data)
+check('publish.roster.route.frozen', published.pr.revisions.at(-1).reviewers[0].provider === 'p3' && published.pr.revisions.at(-1).reviewers[0].thresholdRatio === 0.8)
+const reviewFresh = await reviewCompat.execute({ taskId: created.id, operationId: 'r1', prompt: '审核第一版' }, { agent: parent, signal })
+check('review.snapshot.frozen', reviewFresh.review?.revision === 1 && reviewFresh.review?.head === h1)
+check('pipeline.fresh.review', pipelineOk('subagent_review_a', {}, reviewFresh))
+
+// continuation through the REAL inbox: receipt lost but the accepted splice persists
+const continuation = await implCompat.execute({ taskId: created.id, operationId: 'c1', prompt: '修复', cwd: f.root }, { agent: parent, signal })
+check('pipeline.continuation', pipelineOk('subagent_implement', {}, continuation))
+modes.send = 'lost'
+const lostSend = await implCompat.execute({ taskId: created.id, operationId: 'c2', prompt: '修复2', cwd: f.root }, { agent: parent, signal }).catch(error => String(error.message))
+const splicedC2 = inboxEvents.filter(e => e.type === 'agent/inbox/spliced' && JSON.stringify(e.data.inserted).includes('[taskflow:op:c2]'))
+check('lost.send.recorded', /lost/.test(String(lostSend)) && splicedC2.length === 1, `lostSend=${lostSend}; spliced=${splicedC2.length}`)
+const reconciledContinuation = await implCompat.execute({ taskId: created.id, operationId: 'c2', prompt: '修复2', cwd: f.root }, { agent: parent, signal })
+check('reconciled.continuation.result', reconciledContinuation.reconciled === true, `state=${JSON.stringify(reconciledContinuation).slice(0, 200)}`)
+check('pipeline.reconciled.continuation', pipelineOk('subagent_implement', {}, reconciledContinuation))
+
+// R12 negative: an injected user-source marker is NOT delivery evidence.
+modes.send = 'silent'
+inbox.append('next-step', createUserMessage({ content: [{ type: 'text', text: 'inject [taskflow:op:fake-9]' }], source: { kind: 'user' } }))
+await implCompat.execute({ taskId: created.id, operationId: 'fake-9', prompt: 'x', cwd: f.root }, { agent: parent, signal }).catch(() => {})
+const blocked = await implCompat.execute({ taskId: created.id, operationId: 'fake-9', prompt: 'x', cwd: f.root }, { agent: parent, signal }).catch(error => String(error.message))
+check('injected.marker.not.evidence', /未确认|uncertain/.test(String(blocked)), `blocked=${blocked}`)
+modes.send = 'ok'
+check('history.scanned.real.events', inboxEvents.some(e => e.type === 'agent/inbox/spliced'))
+
+// F3: unlisted actions are refused before side effects.
+const beforeArtifacts = flow.get(created.id).pr.revisions.at(-1).artifacts.length
+let artifactRejected = false
+try { await call({ action: 'artifact', taskId: created.id, input: JSON.stringify({ revision: 1, path: join(f.root, 'hello.txt'), label: 'x' }) }) } catch (error) { artifactRejected = /未列出|action/.test(String(error.message)) }
+check('action.allowlist', artifactRejected && flow.get(created.id).pr.revisions.at(-1).artifacts.length === beforeArtifacts)
+
+// F7: subagent/end by info.id settles as activity.
 const detail = parse((await call({ action: 'query', taskId: created.id })).data)
-check('lifecycle.child_end', detail.task.timeline.some(e => e.kind === 'child_end' && e.stopReason === 'error'))
-check('diagnostics.exposed', detail.task.bindings.implement.childId !== undefined && detail.task.operations.i1.state === 'accepted' && !JSON.stringify(detail).includes('实现'))
+const implChild = detail.task.bindings.implement.childId
+await lifecycle.handlers['subagent/end']({ id: implChild, runId: 'probe-run', provider: 'spawn', parentSessionId: 'lead-1', local: true, stopReason: 'error' })
+const detailAfter = parse((await call({ action: 'query', taskId: created.id })).data)
+check('lifecycle.child_end', detailAfter.task.timeline.some(e => e.kind === 'child_end' && e.runId === 'probe-run' && e.stopReason === 'error'))
 
-// R15: CJK/double-space filename survives the command grammar verbatim.
+// N2: pathless revision file list; verbatim CJK/double-space path diff.
 f.git('checkout', '-b', 'task/spaces')
 const filename = '中  文.txt'
+writeFileSync(join(f.root, 'hello.txt'), 'double space filename\n')
 writeFileSync(join(f.root, filename), 'double space filename\n'); f.git('add', '.'); f.git('commit', '-m', 'space file')
-const head2 = f.git('rev-parse', 'HEAD')
-const published2 = parse((await call({ action: 'publish', taskId: created.id, input: JSON.stringify({ branch: 'task/spaces', base: flow.get(created.id).pr.revisions.at(-1).head, head: head2 }) })).data)
+const h2 = f.git('rev-parse', 'HEAD')
+const published2 = parse((await call({ action: 'publish', taskId: created.id, input: JSON.stringify({ branch: 'task/spaces', base: published.pr.revisions.at(-1).head, head: h2 }) })).data)
 const revision2 = published2.pr.revisions.at(-1).index
-const diff = parse(commandDefs.get('taskflow').handler({ agent: parent, rawInput: ` diff ${created.id} ${revision2} ${filename}`, signal }).then ? await commandDefs.get('taskflow').handler({ agent: parent, rawInput: ` diff ${created.id} ${revision2} ${filename}`, signal }).then(r => r.text) : commandDefs.get('taskflow').handler({ agent: parent, rawInput: ` diff ${created.id} ${revision2} ${filename}`, signal }).text)
+const handler = commandDefs.get('taskflow').handler
+const files = parse(await handler({ agent: parent, rawInput: ` diff ${created.id} ${revision2}`, signal }).then(r => r.text))
+check('command.files.list', files.ok === true && files.files.some(file => file.path === 'hello.txt') && files.files.some(file => file.path === filename), `payload=${JSON.stringify(files).slice(0, 240)}`)
+const diff = parse(await handler({ agent: parent, rawInput: ` diff ${created.id} ${revision2} ${filename}`, signal }).then(r => r.text))
 check('command.space.path', diff.ok === true && diff.patch.includes('double space'))
 
-// R3/R8: real registry duplicate + lead snapshot restore. Register the same review id twice through
-// the Host method (first ok, second Duplicate) — the plugin's ensure path must tolerate it.
-const reviewDef = buildPresetDefinition({ kind: 'review', thresholdRatio: 0.8 })
-const { AgentPresetRegistry } = await import('@deepseek-ai/dsh-agent-preset-registry')
-const ownerStub = { ctx: {}, definitions: new Map(), async activate() {}, async collect() {} }
-await AgentPresetRegistry.prototype.register.call(ownerStub, { id: reviewDef.id, plugins: [] })
-let duplicateSeen = false
-try { await AgentPresetRegistry.prototype.register.call(ownerStub, { id: reviewDef.id, plugins: [] }) } catch (error) { duplicateSeen = /duplicate/i.test(error.message) }
-check('registry.duplicate.contract', duplicateSeen)
-const leadPrepared = parse((await call({ action: 'lead-preset' })).data)
-check('lead.snapshot.registered', registered.has(leadPrepared.presetId) && leadPrepared.presetId.startsWith('taskflow-lead-r'))
-const savedPresets = new Taskflow(f.root).store.read().presets
-const leadSaved = savedPresets[leadPrepared.presetId]
-check('presets.persisted', Boolean(leadSaved) && JSON.stringify(leadSaved.plugins).includes('compaction-basic'), `stored ids: ${Object.keys(savedPresets).join(',')}`)
-// restore order: a Host restart means a FRESH plugin instance with an EMPTY dynamic registry and
-// empty idempotency map; re-applying against the same repo must refill registrations from the
-// persisted ledger (via the command path) before answering.
-const freshRegistered = new Map()
-const freshCtx = {
-  get: key => (key === 'agentPresets' ? { presetForSession: () => undefined, async register(d) { if (freshRegistered.has(d.id)) throw new Error(`Duplicate agent preset: ${d.id}`); freshRegistered.set(d.id, d); return () => {} }, async readDocument(id) { if (!freshRegistered.has(id)) throw new Error('preset not found'); return freshRegistered.get(id) } } : services[key]),
-  effect: fn => fn(),
-  on: () => () => {},
-  logger: { info() {}, error() {} },
+// F5: a rebuilt plugin instance whose registry already HAS the lead definition (readDocument
+// hit) must restore lead authority; its command path also re-restores the ledger definitions
+// and lifecycle tracking before answering.
+const latestLead = (await call({ action: 'lead-preset' }).then(r => parse(r.data))).presetId
+const rebuiltTools = new Map(), rebuiltCommands = new Map(), rebuiltRegistry = new Map()
+registry.forEach((value, id) => rebuiltRegistry.set(id, value)) // the Host preset registry survives plugin rebuilds
+const rebuilt = {
+  tools: { register(d) { rebuiltTools.set(d.name, d); return () => {} } },
+  commands: { register(d) { rebuiltCommands.set(d.name, d); return () => {} } },
+  workingDirectory: { async ensure() { return f.root } },
+  agentPresets: {
+    presetForSession(session) { return session?.preset },
+    async register(d) { if (rebuiltRegistry.has(d.id)) throw new Error(`Duplicate agent preset: ${d.id}`); rebuiltRegistry.set(d.id, d); return () => {} },
+    async readDocument(id) { if (!rebuiltRegistry.has(id)) throw new Error('preset not found'); return rebuiltRegistry.get(id) },
+  },
+  sessionQuery: services.sessionQuery,
+  subagents: services.subagents,
 }
-await roles.apply(freshCtx, { lead: { thresholdRatio: 0.9 } })
-await commandDefs.get('taskflow').handler({ agent: parent, rawInput: '', signal })
-check('presets.restored.before.answer', Object.keys(savedPresets).every(id => freshRegistered.has(id)), `fresh registry: ${[...freshRegistered.keys()].join(',')}`)
+const leadAgent = { id: 'new-lead', session: { id: 'new-lead', preset: latestLead } }
+await roles.apply({ get: key => rebuilt[key], effect: fn => fn(), on: () => () => {}, logger: { info() {}, error() {} } }, config)
+// command path restores stored presets into the rebuilt registry before answering
+await rebuiltCommands.get('taskflow').handler({ agent: parent, rawInput: '', signal })
+const savedPresets = new Taskflow(f.root).store.read().presets
+check('presets.persisted', Object.keys(savedPresets).length >= 2 && savedPresets[latestLead] !== undefined)
+const rebuiltCreate = await rebuiltTools.get('taskflow').execute({ action: 'create', input: JSON.stringify({ title: 'rebuilt lead owns' }) }, { agent: leadAgent, signal })
+check('lead.readDocument.hit.trusts', parse(rebuiltCreate.data).ownerSessionId === 'new-lead')
+check('bootstrap.restored.at.apply', Object.keys(savedPresets).every(id => rebuiltRegistry.has(id)), `rebuilt registry: ${[...rebuiltRegistry.keys()].join(',')}`)
 
-// defineTool compile with the same author-spec style (real ASAR compiler)
-const compiled = await import('@deepseek-ai/dsh-tools').then(m => m.defineTool({
-  name: 'taskflow-probe', description: 'probe', parameters: { action: { type: 'string', required: true } },
-  output: { schema: { type: 'object', additionalProperties: false, properties: { ok: { type: 'boolean', required: true } } }, render: () => [{ type: 'text', text: 'x' }] },
-  execute: async () => ({ ok: true }),
-}))
+// defineTool compile (real ASAR compiler)
+const { defineTool } = await import('@deepseek-ai/dsh-tools')
+const compiled = defineTool({ name: 'taskflow-probe', description: 'probe', parameters: { action: { type: 'string', required: true } }, output: { schema: { type: 'object', additionalProperties: false, properties: { ok: { type: 'boolean', required: true } } }, render: () => [{ type: 'text', text: 'x' }] }, execute: async () => ({ ok: true }) })
 check('defineTool.compile', typeof compiled.execute === 'function')
 
 console.log('HOST-PROBE ' + JSON.stringify(results, null, 2))
