@@ -3,11 +3,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { execFileSync } from 'node:child_process'
 
-export function fixture(t) {
+export function fixture(t, options = {}) {
   const root = mkdtempSync(join(tmpdir(), 'taskflow-test-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
   const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] }).trim()
-  git('init', '-b', 'main'); git('config', 'user.name', 'Taskflow Test'); git('config', 'user.email', 'test@example.invalid')
+  git('init', '-b', 'main', ...(options.objectFormat ? [`--object-format=${options.objectFormat}`] : [])); git('config', 'user.name', 'Taskflow Test'); git('config', 'user.email', 'test@example.invalid')
   writeFileSync(join(root, 'hello.txt'), 'hello\n'); git('add', '.'); git('commit', '-m', 'base')
   const base = git('rev-parse', 'HEAD')
   const commit = (text) => { writeFileSync(join(root, 'hello.txt'), text); git('add', '.'); git('commit', '-m', 'change'); return git('rev-parse', 'HEAD') }

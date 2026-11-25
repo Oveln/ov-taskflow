@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { fixture } from './helpers.mjs'
 import { Taskflow } from '../lib/taskflow.js'
+import { runCheck } from '../lib/checks.js'
 
 // Shape produced by the legacy CLI (commit ae945ba): numeric pr/issue/round, status words, review entries without commit binding.
 const legacy = (id, title, status, extra = {}) => ({
@@ -97,6 +98,42 @@ test('nested v2 corruption in revisions/findings/reviewers/reviews/checks/task f
     assert.throws(() => flow.create({ title: '不应写入' }), `mutation must refuse: ${label}`)
     assert.equal(f.git('rev-parse', 'refs/heads/taskflow-ledger'), seed, `ref must stay: ${label}`)
   }
+})
+
+test('array-shaped base/head are refused as wrong types before any SHA match, ref untouched', t => {
+  const { f, raw } = publishedLedger(t)
+  const valid = raw()
+  // A one-element array stringifies to its element, so a bare RegExp.test would accept it.
+  const headArray = structuredClone(valid)
+  headArray.tasks[0].pr.revisions[0].head = [valid.tasks[0].pr.revisions[0].head]
+  const headSeed = f.seedLedger(headArray)
+  const flow = new Taskflow(f.root)
+  assert.throws(() => flow.list(), /损坏.*head.*字符串/)
+  assert.throws(() => flow.create({ title: '不应写入' }))
+  assert.equal(f.git('rev-parse', 'refs/heads/taskflow-ledger'), headSeed)
+  const baseArray = structuredClone(valid)
+  baseArray.tasks[0].pr.revisions[0].base = [valid.tasks[0].pr.revisions[0].base]
+  const baseSeed = f.seedLedger(baseArray)
+  assert.throws(() => new Taskflow(f.root).list(), /损坏.*base.*字符串/)
+  assert.equal(f.git('rev-parse', 'refs/heads/taskflow-ledger'), baseSeed)
+})
+
+test('sha256 repositories publish, read, review and check end to end', async t => {
+  const f = fixture(t, { objectFormat: 'sha256' }), flow = new Taskflow(f.root)
+  assert.match(f.base, /^[0-9a-f]{64}$/)
+  flow.create({ title: 'SHA256', requiredChecks: ['test'] })
+  f.git('checkout', '-b', 'task/256')
+  const head = f.commit('two-fifty-six\n')
+  assert.match(head, /^[0-9a-f]{64}$/)
+  flow.publish(1, { branch: 'task/256', base: f.base, head, reviewers: [{ id: 'a' }] })
+  flow.review(1, { revision: 1, head, reviewerId: 'a', verdict: 'APPROVE', findings: [] })
+  const result = await runCheck(flow, 1, { name: 'test', argv: [process.execPath, '-e', 'process.exit(0)'] })
+  assert.equal(result.pr.revisions[0].checks.at(-1).exitCode, 0)
+  assert.equal(flow.get(1).status, 'ready')
+  // The persisted sha256 ledger must re-read through the strict schema untouched.
+  const reopened = new Taskflow(f.root).list()[0]
+  assert.equal(reopened.pr.revisions[0].head, head)
+  assert.equal(reopened.status, 'ready')
 })
 
 test('pending check records are valid v2 and never count as passing readiness', t => {
