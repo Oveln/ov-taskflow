@@ -1,12 +1,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { writeFileSync } from 'node:fs'
+import { writeFileSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { fixture } from './helpers.mjs'
 import { Taskflow } from '../lib/taskflow.js'
-let Runtime, normalizeSettings, resolveRoleSettings, buildPresetDefinition, roleKind, presetSnapshotId, queryList, queryTask, queryDiff, parseQueryCommand
+let runtimeModule, Runtime, normalizeSettings, resolveRoleSettings, buildPresetDefinition, roleKind, presetSnapshotId, queryList, queryTask, queryDiff, parseQueryCommand, activationResult
 try {
-  ({ TaskflowRuntime: Runtime } = await import('../lib/runtime.js'))
+  runtimeModule = await import('../lib/runtime.js')
+  Runtime = runtimeModule.TaskflowRuntime
   const settingsModule = await import('../lib/role-settings.js')
   normalizeSettings = settingsModule.normalizeSettings
   resolveRoleSettings = settingsModule.resolveRoleSettings
@@ -16,6 +17,7 @@ try {
   queryTask = queryModule.queryTask
   queryDiff = queryModule.queryDiff
   parseQueryCommand = queryModule.parseQueryCommand
+  activationResult = runtimeModule.activationResult
 } catch {}
 const settings = { implement: { provider: 'test', model: 'coder', thresholdRatio: 0.7 }, reviewers: [{ id: 'a', name: '审核 A', provider: 'test', model: 'critic', thresholdRatio: 0.8, enabled: true }] }
 function fakeBackend() {
@@ -348,7 +350,7 @@ test('R11: leftover pending intents reconcile by evidence without a blind resend
   assert.equal(backend.calls.filter(c => c.type === 'start').length, 0)
 })
 
-test('R12: continuation evidence requires a real accepted user/message event carrying the marker', async t => {
+test('R12: continuation evidence requires a real accepted inbox splice carrying the marker', async t => {
   const f = fixture(t), flow = new Taskflow(f.root)
   flow.create({ title: '续接', ownerSessionId: 'lead-1' })
   const backend = fakeBackend()
@@ -359,20 +361,20 @@ test('R12: continuation evidence requires a real accepted user/message event car
     subagents: backend, settings: () => settings,
     readChildHistory: async (childId, { marker: opMarker }) => {
       backend.calls.push({ type: 'history', childId, marker: opMarker })
-      return adapter.verify(opMarker) ? [{ type: 'user/message', text: `收到指令 ${opMarker}` }] : [{ type: 'tool/result', text: `junk containing ${opMarker}` }]
+      return adapter.verify(opMarker) ? [{ type: 'agent/inbox/spliced', seq: 9, messageId: 'inbox-1', text: `{"content":"${opMarker}","source":{"kind":"agent-message"}}` }] : [{ type: 'user/message', text: `injectable context mentioning ${opMarker}` }]
     },
   })
   await runtime.dispatch({ repo: f.root, taskId: 1, role: 'implement', operationId: 'base-1', prompt: '实现', cwd: f.root }, parent, signal)
   backend.sendMessage = async () => { throw new Error('send timed out') }
   const request = { repo: f.root, taskId: 1, role: 'implement', operationId: 'repair-1', prompt: '修复', cwd: f.root }
   await assert.rejects(runtime.dispatch(request, parent, new AbortController().signal), /timed out/)
-  // A tool/result event carrying the marker is NOT inbox evidence: still blocked, no resend.
-  await assert.rejects(runtime.dispatch(request, parent, new AbortController().signal), /未确认|uncertain/, 'non-inbox events are not delivery evidence')
+  // A user/message event is NOT inbox acceptance (it also arises from injects): still blocked, no resend.
+  await assert.rejects(runtime.dispatch(request, parent, new AbortController().signal), /未确认|uncertain/, 'user/message context is not delivery evidence')
   assert.equal(backend.calls.filter(c => c.type === 'send').length, 0, 'no blind resend without evidence')
-  // The adapter then verifies a REAL user/message inbox event for the same operation: reconciled.
+  // A real agent/inbox/spliced acceptance with the marker proves delivery of the same operation.
   adapter.verify = () => true
   const recovered = await runtime.dispatch(request, parent, new AbortController().signal)
-  assert.equal(recovered.reconciled, true, 'a real accepted user/message event with the marker proves delivery')
+  assert.equal(recovered.reconciled, true, 'a real accepted splice with the marker proves delivery')
   assert.equal(flow.get(1).operations['repair-1'].state, 'accepted')
   assert.ok(backend.calls.some(c => c.type === 'history'))
 })
@@ -503,5 +505,140 @@ test('R15: the command grammar keeps the raw path tail verbatim', () => {
   assert.deepEqual(parseQueryCommand('7'), { kind: 'task', taskId: 7 })
   assert.deepEqual(parseQueryCommand(''), { kind: 'list' })
   assert.equal(parseQueryCommand('nonsense').kind, 'unknown')
+})
+
+test('R8/N2: queryList exposes the latest lead snapshot id for pre-create UI flows', t => {
+  const { root } = fixture(t), flow = new Taskflow(root)
+  assert.equal(queryList(flow).leadPreset, null, 'no snapshot yet')
+  flow.definePreset({ id: 'taskflow-lead-r0p6', kind: 'lead', thresholdRatio: 0.6, name: 'lead', description: '', plugins: [{ id: 'compaction-basic', name: '@deepseek-ai/dsh-compaction-basic', config: { thresholdRatio: 0.6 } }] })
+  flow.definePreset({ id: 'taskflow-lead-r0p9', kind: 'lead', thresholdRatio: 0.9, name: 'lead', description: '', plugins: [{ id: 'compaction-basic', name: '@deepseek-ai/dsh-compaction-basic', config: { thresholdRatio: 0.9 } }] })
+  const list = queryList(flow)
+  assert.equal(list.leadPreset, 'taskflow-lead-r0p9', 'the newest lead snapshot by stored time wins')
+  assert.equal(list.ok, true)
+})
+
+// ---- review round 2 (F1–F8, N1, N2) ----
+
+test('F1: activation results drop null fields so every declared-string schema stays valid', () => {
+  assert.equal(typeof activationResult, 'function', 'activationResult shape helper must exist')
+  assert.deepEqual(activationResult({ kind: 'continuation', childId: 'c1', messageId: null, cwd: null, reconciled: true }), { kind: 'continuation', childId: 'c1', reconciled: true })
+  const withReview = activationResult({ kind: 'activation', childId: 'c2', messageId: 'm', cwd: 'd', review: { revision: 2, head: 'abc' } })
+  assert.deepEqual(withReview.review, { revision: 2, head: 'abc' })
+})
+
+test('F4: publish freezes the full reviewer route; dispatch uses the frozen snapshot after config changes', async t => {
+  const f = fixture(t), flow = new Taskflow(f.root)
+  flow.create({ title: '快照路线', ownerSessionId: 'lead-1', requiredChecks: ['test'] })
+  f.git('checkout', '-b', 'task/snap')
+  const head = f.commit('snap\n')
+  const live = { implement: { provider: 'p', model: 'm', thresholdRatio: 0.7 }, reviewers: [{ id: 'a', name: '审核 A', focus: '需求边界', enabled: true, provider: 'original', model: 'm1', reasoningEffort: '', thresholdRatio: 0.8 }] }
+  const backend = fakeBackend()
+  const runtime = new Runtime({
+    subagents: backend, settings: () => live,
+    preparePreset: async (role, route) => buildPresetDefinition({ kind: roleKind(role), thresholdRatio: route.thresholdRatio }).id,
+  })
+  await runtime.publishTask('lead-1', { repo: f.root, taskId: 1, branch: 'task/snap', base: f.base, head })
+  const frozen = flow.get(1).pr.revisions[0].reviewers[0]
+  assert.equal(frozen.provider, 'original', 'publish must freeze the full route, not just id/name')
+  assert.equal(frozen.thresholdRatio, 0.8)
+  assert.equal(frozen.focus, '需求边界')
+  live.reviewers = [{ id: 'b', name: '审核 B', focus: '其它', enabled: true, provider: 'changed', model: 'm9', reasoningEffort: '', thresholdRatio: 0.9 }]
+  const parent = { id: 'lead-1', session: { id: 'lead-1' } }
+  await runtime.dispatch({ repo: f.root, taskId: 1, role: 'review-a', operationId: 'rev-1', prompt: '审核' }, parent, new AbortController().signal)
+  const startCall = backend.calls.find(c => c.type === 'start')
+  assert.equal(startCall.args.agentOptions.provider, 'original', 'dispatch must use the frozen route')
+  assert.equal(startCall.args.agentOptions.model, 'm1')
+  assert.match(startCall.args.agentPreset, /r0p8/, 'preset threshold comes from the frozen snapshot')
+})
+
+test('F7: lifecycle tracking rebuilds from the ledger, including through accepted retries, with runId dedup', async t => {
+  const f = fixture(t), flow = new Taskflow(f.root)
+  flow.create({ title: '恢复映射', ownerSessionId: 'lead-1' })
+  const childId = 'bound-child-7'
+  flow.mutate(1, task => {
+    task.bindings.implement = { childId, name: 'n', cwd: f.root, route: { provider: 'p', model: 'm', thresholdRatio: 0.7 }, preset: 'preset-1', created: new Date().toISOString() }
+    task.operations.op1 = { role: 'implement', prompt: 'p', state: 'accepted', phase: 'start', childId, at: new Date().toISOString(), result: { kind: 'activation', childId } }
+  })
+  const runtime = new Runtime({ subagents: fakeBackend(), settings: () => settings })
+  const parent = { id: 'lead-1', session: { id: 'lead-1' } }
+  const dup = await runtime.dispatch({ repo: f.root, taskId: 1, role: 'implement', operationId: 'op1', prompt: 'p', cwd: f.root }, parent, new AbortController().signal)
+  assert.equal(dup.duplicate, true, 'accepted retries still return idempotently')
+  const end = { id: childId, runId: 'run-x', provider: 'spawn', parentSessionId: 'lead-1', local: true, stopReason: 'error' }
+  await runtime.handleChildEnd(end)
+  assert.equal(flow.get(1).timeline.filter(e => e.kind === 'child_end' && e.runId === 'run-x').length, 1, 'a restored child must settle through the lifecycle')
+  await runtime.handleChildEnd(end)
+  assert.equal(flow.get(1).timeline.filter(e => e.kind === 'child_end' && e.runId === 'run-x').length, 1, 'the same runId settles once')
+  // explicit restore path for callers that know the repo: the SAME runId stays deduped ledger-wide
+  const runtime2 = new Runtime({ subagents: fakeBackend(), settings: () => settings })
+  await runtime2.restoreChildren(f.root)
+  await runtime2.handleChildEnd({ ...end, runId: 'run-x' })
+  assert.equal(new Taskflow(f.root).get(1).timeline.filter(e => e.kind === 'child_end' && e.runId === 'run-x').length, 1, 'the same residency epoch settles once across restored instances')
+  void runtime2
+})
+
+test('F8: feedback handoff recovers across pause, lost receipts, and late binding with raw text preserved', async t => {
+  const f = fixture(t), flow = new Taskflow(f.root)
+  flow.create({ title: '交接', ownerSessionId: 'lead-1', requiredChecks: ['test'] })
+  const backend = fakeBackend()
+  const historyCalls = []
+  const runtime = new Runtime({
+    subagents: backend, settings: () => settings,
+    readChildHistory: async (childId, { marker: opMarker }) => { historyCalls.push(opMarker); return [{ type: 'agent/inbox/spliced', seq: 7, messageId: 'inbox-1', text: `{"content":"${opMarker}"}` }] },
+  })
+  const parent = { id: 'lead-1', session: { id: 'lead-1' } }
+  const signal = new AbortController().signal
+  // paused: ledger write lands, dispatch is refused; after resume the SAME messageId delivers.
+  const raw = '  原文 保留 空白\n'
+  await runtime.dispatch({ repo: f.root, taskId: 1, role: 'implement', operationId: 'op0', prompt: '实现', cwd: f.root }, parent, signal)
+  flow.pause(1, true)
+  await assert.rejects(runtime.deliverFeedback(parent, { repo: f.root, taskId: 1, text: raw, source: { sessionId: 'lead-1', messageId: 'm1' } }), /暂停/)
+  flow.pause(1, false)
+  const delivered = await runtime.deliverFeedback(parent, { repo: f.root, taskId: 1, text: raw, source: { sessionId: 'lead-1', messageId: 'm1' } })
+  assert.equal(delivered.delivered, true, 'retry after resume must not be swallowed as a duplicate')
+  const feedbackEvent = flow.get(1).timeline.filter(e => e.kind === 'feedback').at(-1)
+  assert.equal(feedbackEvent.body, raw, 'original whitespace must be preserved verbatim in the ledger')
+  const sendText = JSON.stringify(backend.calls.filter(c => c.type === 'send').at(-1).content)
+  assert.ok(sendText.includes('原文 保留 空白'))
+  // unknown receipt: retry reuses the SAME operation; without inbox evidence it stays blocked…
+  backend.sendMessage = async () => { throw new Error('receipt lost') }
+  const adapter = { verify: () => false }
+  runtime.readChildHistory = async (childId, { marker: opMarker }) => { historyCalls.push(opMarker); return adapter.verify(opMarker) ? [{ type: 'agent/inbox/spliced', seq: 9, messageId: 'inbox-2', text: `{"content":"${opMarker}"}` }] : [] }
+  await assert.rejects(runtime.deliverFeedback(parent, { repo: f.root, taskId: 1, text: '第二轮', source: { sessionId: 'lead-1', messageId: 'm2' } }), /receipt lost/, 'the ledger write lands even when the handoff dispatch fails')
+  await assert.rejects(runtime.deliverFeedback(parent, { repo: f.root, taskId: 1, text: '第二轮', source: { sessionId: 'lead-1', messageId: 'm2' } }), /未确认|receipt/)
+  assert.equal(flow.get(1).operations['fb-1-2'].state, 'uncertain')
+  // …and once the inbox splice IS verifiable, the same handoff intent reconciles.
+  adapter.verify = () => true
+  const recovered = await runtime.deliverFeedback(parent, { repo: f.root, taskId: 1, text: '第二轮', source: { sessionId: 'lead-1', messageId: 'm2' } })
+  assert.equal(recovered.dispatch?.reconciled, true, 'the same handoff intent reconciles by inbox evidence')
+  assert.ok(historyCalls.length >= 1, 'reconciliation must consult the bounded history adapter')
+})
+
+test('N1: design dispatch starts from the project HEAD without a published revision', async t => {
+  const { root, backend, runtime, parent } = ready(t)
+  const result = await runtime.dispatch({ repo: root, taskId: 1, role: 'design', operationId: 'd1', prompt: '出设计' }, parent, new AbortController().signal)
+  assert.ok(result.childId, 'design must start before any publish')
+  const directory = join(root, '.taskflow', 'worktrees', 'task-1-design')
+  assert.ok(existsSync(directory), 'design gets its detached start workspace')
+  assert.equal(backend.calls.find(c => c.type === 'start').args.cwd, directory)
+})
+
+test('N2: the command grammar restores pathless revision file lists alongside verbatim paths', t => {
+  const parsed = parseQueryCommand('diff 1 1')
+  assert.deepEqual(parsed, { kind: 'diff', taskId: 1, revision: 1, path: undefined }, 'pathless diff resolves the file list')
+  const withPath = parseQueryCommand('diff 1 1 中  文.txt')
+  assert.equal(withPath.path, '中  文.txt', 'the path tail stays verbatim')
+  const f = fixture(t), flow = new Taskflow(f.root)
+  flow.create({ title: '清单', ownerSessionId: 'lead-1', requiredChecks: ['test'] })
+  f.git('checkout', '-b', 'task/n2')
+  writeFileSync(join(f.root, 'hello.txt'), 'n2 file\n')
+  f.git('add', '.'); f.git('commit', '-m', 'n2')
+  const head = f.git('rev-parse', 'HEAD')
+  flow.publish(1, { branch: 'task/n2', base: f.base, head, reviewers: [{ id: 'a' }] })
+  const list = queryDiff(flow, 1, 1)
+  assert.equal(list.ok, true)
+  assert.deepEqual(list.files.map(file => file.path), ['hello.txt'])
+  const file = queryDiff(flow, 1, 1, 'hello.txt')
+  assert.equal(file.ok, true)
+  assert.match(file.patch, /n2 file/)
 })
 // -- round 1 end --
