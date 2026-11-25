@@ -1,12 +1,13 @@
 # ov-taskflow bundle patch
 #
-# 四个角色 preset + 一行顶层角色模型设置。
+# 顶层角色模型设置 + 四个角色 preset（bootstrap 回退）。
 #
-# 改角色模型：**不要改这个文件**。用 Settings → Taskflow 角色 页面改，
-#   保存即对当前会话的下一次派发生效。这里的 config 只是出厂默认值。
-# 加审核线：复制 role-review-b 的默认值 + lib/roles.js 里的 ROLES/ROLE_PRESETS/
-#   ROLE_TOOLS 三张表各加一项。
-# 改 compact 阈值：改对应 preset 里 compaction-basic 的 thresholdRatio
+# 改角色模型/审核名单/主 Session 阈值：**不要改这个文件**。Settings → Taskflow roles 保存后，
+#   新派发/新主 Session 生效；进行中的子会话保留绑定里的快照。这里的 config 只是出厂默认值。
+# 加审核线：Settings 审核名单加一项（稳定小写 id）；无需改代码表。
+# 角色 preset 快照：lib/compaction.js 的 canonical 模板按角色阈值生成，经 agentPresets 注册并
+#   在 ledger 持久化（Taskflow.definePreset），重启后先恢复快照再续接既有子会话。
+#   下面的静态 preset 行只是 registry 不可用时的回退，不承载阈值热调。
 
 - insert:
     # ============================================================
@@ -29,18 +30,34 @@
           provider: zai-coding-cn
           model: glm-5.3
           reasoningEffort: high
+          thresholdRatio: 0.8
         implement:
           provider: opencode-go
           model: deepseek-v4.1-flash
           reasoningEffort: max
-        review-a:
-          provider: zai-coding-cn
-          model: glm-5.3-flash
-          reasoningEffort: ''
-        review-b:
-          provider: xc
-          model: gpt-6.1-sol
-          reasoningEffort: ''
+          thresholdRatio: 0.8
+        reviewers:
+          - id: a
+            name: 审核 A
+            focus: 需求、行为和边界
+            enabled: true
+            provider: zai-coding-cn
+            model: glm-5.3-flash
+            reasoningEffort: ''
+            thresholdRatio: 0.8
+          - id: b
+            name: 审核 B
+            focus: 代码、测试和回归
+            enabled: true
+            provider: xc
+            model: gpt-6.1-sol
+            reasoningEffort: ''
+            thresholdRatio: 0.8
+        lead:
+          thresholdRatio: 0.6
+      # 这里的 config 只是出厂默认。保存的修改经 normalizeSettings 在每次新派发时读取；
+      # 角色压缩阈值由 lib/compaction.js 生成 preset 快照（经 agentPresets 注册并在 ledger 持久化），
+      # 主 Session 阈值经新快照对下一个新建主 Session 生效；进行中的子会话保留原快照。
 
     # ============================================================
     # 协调者
@@ -68,7 +85,8 @@
                 worktree 之间不共享缓存，不处理就会 N 份依赖。各技术栈做法见 skill 的
                 references/roles.md。
 
-                任务状态只经 taskflow.sh 读写，绝不手改 ledger。每次状态转移立刻落账。
+                任务状态只经 taskflow 工具与 scripts/taskflow.mjs CLI 读写，绝不手改 ledger。
+                每次状态转移立刻落账。
 
           - id: skill-filesystem
             name: '@deepseek-ai/dsh-skill-filesystem'
