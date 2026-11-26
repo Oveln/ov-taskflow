@@ -937,16 +937,17 @@ test('feedback backlog reports unrelated uncertain operation id', async t => {
 test('feedback backlog caps the return at 100 entries and reports omittedCount', async t => {
   const { root, backend, runtime, parent } = ready(t)
   const signal = new AbortController().signal
-  // 101 feedback events saved while no implement binding exists: all without operations.
-  for (let i = 1; i <= 101; i++) {
+  // 100 feedback events saved while no implement binding exists: all without operations. The
+  // handoff call itself appends the 101st event, so one call processes 101 operation-less events.
+  for (let i = 1; i <= 100; i++) {
     const saved = await runtime.deliverFeedback(parent, { repo: root, taskId: 1, text: `积压 ${i}`, source: { sessionId: 'lead-1', messageId: `m-${i}` } })
     assert.equal(saved.delivered, false)
   }
   await runtime.dispatch({ repo: root, taskId: 1, role: 'implement', operationId: 'op0', prompt: '实现', cwd: root }, parent, signal)
   const result = await runtime.deliverFeedback(parent, { repo: root, taskId: 1, text: '触发交接', source: { sessionId: 'lead-1', messageId: 'm-final' } })
   assert.equal(result.delivered, true)
-  assert.equal(result.feedbackVersion, 102)
-  assert.equal(result.operationId, 'fb-1-102', 'the top-level outcome stays bound to this call\'s source event')
+  assert.equal(result.feedbackVersion, 101)
+  assert.equal(result.operationId, 'fb-1-101', 'the top-level outcome stays bound to this call\'s source event')
   assert.equal(backend.calls.filter(c => c.type === 'send').length, 101, 'every backlog event is really processed, not just reported')
   assert.equal(result.backlog.length, 100)
   assert.equal(result.omittedCount, 1)
