@@ -133,7 +133,46 @@ const ctx = {
   logger: { info() {}, error(...args) { results['logger.error'] = args.join(' ').slice(0, 300) } },
 }
 console.log('PROBE_STAGE apply:start')
-await roles.apply(ctx, config)
+// F5: seed a stored lead definition and gate the public corpus answer behind a deferred promise.
+// A non-awaiting apply would return (and let a dynamic lead resolve) while the definition is
+// still unregistered; a barrier apply must return only AFTER the restore registered it.
+const seededLead = buildPresetDefinition({ kind: 'lead', thresholdRatio: 0.6 })
+flow.definePreset(seededLead)
+let releaseCorpus
+const corpusGate = new Promise(resolve => { releaseCorpus = resolve })
+services.sessionQuery.listSessions = async () => { await corpusGate; return [{ cwd: f.root }] }
+const applying = roles.apply(ctx, config)
+check('f5.pending.while.corpus.gated', !registry.has(seededLead.id), 'the gated corpus must keep the restore unresolved')
+releaseCorpus()
+await applying
+check('f5.barrier.restored.at.apply', registry.has(seededLead.id), 'apply must await the bootstrap restore before returning')
+console.log('PROBE_STAGE f5:barrier-done')
+
+// F5 first attach: an EMPTY corpus but the workspace registry carries the repo — the ledger's
+// stored definitions must still be restored by apply alone (no cold Agent, no prior tool call).
+const attachRegistry = new Map()
+const attachTools = new Map()
+await roles.apply({
+  get: key => key === 'tools' ? { register(d) { attachTools.set(d.name, d); return () => {} } }
+    : key === 'workspaceRegistry' ? { list: () => [{ path: f.root, title: 'Attach project' }] }
+    : key === 'sessionQuery' ? { listSessions: async () => [] }
+    : key === 'agentPresets' ? {
+      presetForSession: () => undefined,
+      async register(d) { if (attachRegistry.has(d.id)) throw new Error(`Duplicate agent preset: ${d.id}`); attachRegistry.set(d.id, d); return () => {} },
+      async readDocument(id) { if (!attachRegistry.has(id)) throw new Error('preset not found'); return attachRegistry.get(id) },
+    }
+    : key === 'subagents' ? services.subagents
+    : key === 'llm' ? services.llm
+    : key === 'commands' ? { register() { return () => {} } }
+    : undefined,
+  reflect: { provide() {} },
+  effect: fn => fn(),
+  on: () => () => {},
+  logger: { info() {}, error(...args) { results['attach.logger.error'] = args.join(' ').slice(0, 300) } },
+}, config)
+check('f5.first.attach.restored', attachRegistry.has(seededLead.id), 'a workspace only the registry lists must restore at apply')
+check('f5.first.attach.tools', ['subagent_design', 'subagent_implement', 'subagent_review_a', 'subagent_review_b', 'taskflow'].every(n => attachTools.has(n)))
+console.log('PROBE_STAGE f5:attach-done')
 console.log('PROBE_STAGE apply:done')
 check('subagent.end.wired', typeof lifecycle.handlers['subagent/end'] === 'function')
 check('tools.registered', ['subagent_design', 'subagent_implement', 'subagent_review_a', 'subagent_review_b', 'taskflow'].every(n => toolsDefs.has(n)))

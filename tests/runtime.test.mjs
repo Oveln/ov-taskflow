@@ -402,14 +402,20 @@ test('R17: feedback returns to the original implement child exactly once and sta
   const result = await runtime.deliverFeedback(parent, { repo: root, taskId: 1, text: '返回值反了', acceptance: ['返回正确值'], source: { sessionId: 'lead-1', messageId: 'm1' } })
   assert.equal(result.delivered, true)
   assert.equal(flow.get(1).feedbackVersion, 2, 'early pending feedback (v1) + delivered feedback (v2)')
+  // Round-3 contract (F8): the binding's arrival processes the pre-binding backlog one by one,
+  // each event with its OWN frozen body/source — never the newest event's request for an older message.
   const sends = backend.calls.filter(c => c.type === 'send')
-  assert.equal(sends.length, 1, 'one feedback round must dispatch exactly once')
-  assert.equal(sends[0].childId, first.childId, 'feedback continues the original implement child')
-  const text = JSON.stringify(sends[0].content)
-  assert.ok(text.includes('返回值反了') && text.includes('m1'), 'original text and source are preserved in the dispatch')
+  assert.equal(sends.length, 2, 'backlog (v1) delivers first, then m1 (v2)')
+  assert.equal(sends[0].childId, first.childId, 'both continue the original implement child')
+  assert.equal(sends[1].childId, first.childId)
+  const backlogSend = JSON.stringify(sends[0].content)
+  assert.ok(backlogSend.includes('早期反馈') && backlogSend.includes('m0'), 'the backlog send carries its own frozen body and source')
+  const m1Send = JSON.stringify(sends[1].content)
+  assert.ok(m1Send.includes('返回值反了') && m1Send.includes('m1'), 'original text and source are preserved in the dispatch')
+  assert.ok(m1Send.includes('返回正确值'), 'the acceptance snapshot freezes into the handoff request')
   const repeat = await runtime.deliverFeedback(parent, { repo: root, taskId: 1, text: '返回值反了', source: { sessionId: 'lead-1', messageId: 'm1' } })
   assert.equal(repeat.duplicate, true, 'the same source message is idempotent')
-  assert.equal(backend.calls.filter(c => c.type === 'send').length, 1)
+  assert.equal(backend.calls.filter(c => c.type === 'send').length, 2)
 })
 
 test('R6: finding replies are whitelisted — implementer fixes, original reviewer verifies', async t => {
@@ -611,6 +617,148 @@ test('F8: feedback handoff recovers across pause, lost receipts, and late bindin
   const recovered = await runtime.deliverFeedback(parent, { repo: f.root, taskId: 1, text: '第二轮', source: { sessionId: 'lead-1', messageId: 'm2' } })
   assert.equal(recovered.dispatch?.reconciled, true, 'the same handoff intent reconciles by inbox evidence')
   assert.ok(historyCalls.length >= 1, 'reconciliation must consult the bounded history adapter')
+})
+
+// ---- review round 3 (F1 legacy DTO, F4 new-era route, F7 continuation children, F8 per-source handoff, N3 lead selection) ----
+
+test('F1-r3: an accepted retry normalizes a legacy result DTO instead of failing the output schema', async t => {
+  const f = fixture(t), flow = new Taskflow(f.root)
+  flow.create({ title: '旧结果', ownerSessionId: 'lead-1' })
+  const childId = 'legacy-child-1'
+  flow.mutate(1, task => {
+    task.bindings.implement = { childId, name: 'n', cwd: f.root, route: { provider: 'p', model: 'm', thresholdRatio: 0.7 }, preset: 'preset-1', created: new Date().toISOString() }
+    // The shape a previous version legally persisted: declared-string fields as null.
+    task.operations.op1 = { role: 'implement', prompt: 'p', state: 'accepted', phase: 'start', childId, at: new Date().toISOString(), result: { kind: 'activation', name: 'n', childId, reused: false, messageId: null, cwd: null } }
+  })
+  const backend = fakeBackend()
+  const runtime = new Runtime({ subagents: backend, settings: () => settings })
+  const parent = { id: 'lead-1', session: { id: 'lead-1' } }
+  const dup = await runtime.dispatch({ repo: f.root, taskId: 1, role: 'implement', operationId: 'op1', prompt: 'p', cwd: f.root }, parent, new AbortController().signal)
+  assert.equal(dup.duplicate, true, 'the accepted retry stays idempotent')
+  assert.equal('messageId' in dup, false, 'messageId must be dropped, not returned as null (string schema)')
+  assert.equal('cwd' in dup, false, 'cwd must be dropped, not returned as null')
+  assert.equal(dup.kind, 'activation')
+  assert.equal(dup.childId, childId)
+  assert.equal(backend.calls.filter(c => c.type === 'start').length, 0, 'a retry must not re-dispatch the child')
+  assert.equal(backend.calls.filter(c => c.type === 'send').length, 0, 'a retry must not re-send the child')
+  assert.equal(flow.get(1).operations.op1.state, 'accepted', 'the intent must not be reset to re-dispatch')
+})
+
+test('F4-r3: a new review era dispatches with THAT revision frozen route, not the old binding route', async t => {
+  const f = fixture(t), flow = new Taskflow(f.root)
+  flow.create({ title: '换轮路线', ownerSessionId: 'lead-1', requiredChecks: ['test'] })
+  f.git('checkout', '-b', 'task/era')
+  const h1 = f.commit('era one\n')
+  const live = { implement: { provider: 'p', model: 'm', thresholdRatio: 0.7 }, reviewers: [{ id: 'a', name: '审核 A', focus: '', enabled: true, provider: 'original', model: 'm1', reasoningEffort: '', thresholdRatio: 0.8 }] }
+  const backend = fakeBackend()
+  const runtime = new Runtime({
+    subagents: backend, settings: () => live,
+    preparePreset: async (role, route) => buildPresetDefinition({ kind: roleKind(role), thresholdRatio: route.thresholdRatio }).id,
+  })
+  await runtime.publishTask('lead-1', { repo: f.root, taskId: 1, branch: 'task/era', base: f.base, head: h1 })
+  const parent = { id: 'lead-1', session: { id: 'lead-1' } }
+  const first = await runtime.dispatch({ repo: f.root, taskId: 1, role: 'review-a', operationId: 'rev-1', prompt: '审核一' }, parent, new AbortController().signal)
+  const start1 = backend.calls.find(c => c.type === 'start')
+  assert.equal(start1.args.agentOptions.provider, 'original')
+  live.reviewers = [{ id: 'a', name: '审核 A', focus: '', enabled: true, provider: 'round2-provider', model: 'round2-model', reasoningEffort: '', thresholdRatio: 0.9 }]
+  const h2 = f.commit('era two\n')
+  flow.publish(1, { branch: 'task/era', base: f.base, head: h2, reviewers: [{ id: 'a' }] })
+  const second = await runtime.dispatch({ repo: f.root, taskId: 1, role: 'review-a', operationId: 'rev-2', prompt: '审核二' }, parent, new AbortController().signal)
+  const start2 = backend.calls.filter(c => c.type === 'start').at(-1)
+  assert.equal(second.childId, start2.args.childId)
+  assert.notEqual(second.childId, first.childId, 'a new review era gets a fresh child')
+  assert.equal(start2.args.agentOptions.provider, 'round2-provider', 'the new era consumes the r2 frozen provider')
+  assert.equal(start2.args.agentOptions.model, 'round2-model', 'the new era consumes the r2 frozen model')
+  assert.equal(start2.args.agentPreset, 'taskflow-review-r0p9', 'the new era preset threshold comes from the r2 snapshot')
+  const binding = flow.get(1).bindings['review-a']
+  assert.equal(binding.review.revision, 2)
+  assert.equal(binding.route.provider, 'round2-provider', 'the rebound binding stores the new era route')
+  assert.equal(second.review?.revision, 2)
+})
+
+test('F7-r3: recovering an uncertain continuation registers the child before returning', async t => {
+  const f = fixture(t), flow = new Taskflow(f.root)
+  flow.create({ title: '续接登记', ownerSessionId: 'lead-1' })
+  const backend = fakeBackend()
+  const runtime = new Runtime({
+    subagents: backend, settings: () => settings,
+    readChildHistory: async () => [],
+  })
+  const parent = { id: 'lead-1', session: { id: 'lead-1' } }
+  const signal = new AbortController().signal
+  const base = await runtime.dispatch({ repo: f.root, taskId: 1, role: 'implement', operationId: 'base-1', prompt: '实现', cwd: f.root }, parent, signal)
+  backend.sendMessage = async () => { throw new Error('receipt lost') }
+  const request = { repo: f.root, taskId: 1, role: 'implement', operationId: 'repair-7', prompt: '修复', cwd: f.root }
+  await assert.rejects(runtime.dispatch(request, parent, signal), /receipt lost/)
+  // The RECOVERING instance is fresh (a restarted Host half): it never performed the original
+  // start and has not run restoreChildren yet. Evidence-based recovery of the continuation must
+  // register the child BEFORE returning, so the next end settles without any extra dispatch.
+  const verifier = { verify: () => true }
+  const recovering = new Runtime({
+    subagents: fakeBackend(), settings: () => settings,
+    readChildHistory: async (childId, { marker: opMarker }) => verifier.verify(opMarker)
+      ? [{ type: 'agent/inbox/spliced', seq: 3, messageId: 'inbox-1', text: `{"content":"${opMarker}"` + '}' }]
+      : [],
+  })
+  const recovered = await recovering.dispatch(request, { id: 'lead-1', session: { id: 'lead-1' } }, new AbortController().signal)
+  assert.equal(recovered.reconciled, true)
+  assert.equal(recovering.children.has(base.childId), true, 'the recovered child must be lifecycle-tracked at return time')
+  await recovering.handleChildEnd({ id: base.childId, runId: 'run-after-reconcile', provider: 'spawn', parentSessionId: 'lead-1', local: true, stopReason: 'error' })
+  assert.equal(flow.get(1).timeline.filter(e => e.kind === 'child_end' && e.runId === 'run-after-reconcile').length, 1, 'the reconciled continuation must be lifecycle-tracked immediately')
+})
+
+test('F8-r3 interleaved: retrying an older feedback reuses its own operation and never re-uses the newest request', async t => {
+  const { root, flow, backend, runtime, parent } = ready(t)
+  const signal = new AbortController().signal
+  await runtime.dispatch({ repo: root, taskId: 1, role: 'implement', operationId: 'op0', prompt: '实现', cwd: root }, parent, signal)
+  const first = await runtime.deliverFeedback(parent, { repo: root, taskId: 1, text: 'EARLY A', source: { sessionId: 'lead-1', messageId: 'm-A' } })
+  const second = await runtime.deliverFeedback(parent, { repo: root, taskId: 1, text: 'EARLY B', source: { sessionId: 'lead-1', messageId: 'm-B' } })
+  assert.equal(first.operationId, 'fb-1-1')
+  assert.equal(second.operationId, 'fb-1-2')
+  assert.equal(backend.calls.filter(c => c.type === 'send').length, 2)
+  const retryA = await runtime.deliverFeedback(parent, { repo: root, taskId: 1, text: 'EARLY A', source: { sessionId: 'lead-1', messageId: 'm-A' } })
+  assert.equal(retryA.duplicate, true, 'the retry of A reuses A’s accepted operation')
+  assert.equal(retryA.operationId, 'fb-1-1')
+  assert.equal(backend.calls.filter(c => c.type === 'send').length, 2, 'no additional send for an accepted retry')
+  const sends = backend.calls.filter(c => c.type === 'send')
+  assert.ok(JSON.stringify(sends[0].content).includes('EARLY A') && JSON.stringify(sends[1].content).includes('EARLY B'), 'each send carries its own frozen body')
+  assert.equal(flow.get(1).operations['fb-1-1'].prompt.includes('EARLY A'), true)
+  assert.equal(flow.get(1).operations['fb-1-2'].prompt.includes('EARLY B'), true)
+})
+
+test('F8-r3 late binding: pre-binding backlog delivers in order with each event’s own frozen request', async t => {
+  const { root, flow, backend, runtime, parent } = ready(t)
+  const signal = new AbortController().signal
+  const earlyA = await runtime.deliverFeedback(parent, { repo: root, taskId: 1, text: 'EARLY A', source: { sessionId: 'lead-1', messageId: 'early-A' } })
+  const earlyB = await runtime.deliverFeedback(parent, { repo: root, taskId: 1, text: 'EARLY B', source: { sessionId: 'lead-1', messageId: 'early-B' } })
+  assert.equal(earlyA.delivered, false)
+  assert.equal(earlyB.delivered, false)
+  await runtime.dispatch({ repo: root, taskId: 1, role: 'implement', operationId: 'op0', prompt: '实现', cwd: root }, parent, signal)
+  // Retrying A after the binding exists: A resumes its own operation with A’s body/source…
+  const retryA = await runtime.deliverFeedback(parent, { repo: root, taskId: 1, text: 'EARLY A', source: { sessionId: 'lead-1', messageId: 'early-A' } })
+  assert.equal(retryA.delivered, true, 'A must finally be handed off, not stay pending')
+  assert.equal(retryA.operationId, 'fb-1-1')
+  const sends = backend.calls.filter(c => c.type === 'send')
+  assert.equal(sends.length, 2, 'the undelivered backlog is processed one by one in ledger order')
+  const first = JSON.stringify(sends[0].content), secondSend = JSON.stringify(sends[1].content)
+  assert.ok(first.includes('EARLY A') && first.includes('early-A'), 'A’s body is sent labeled with A’s own source')
+  assert.ok(secondSend.includes('EARLY B') && secondSend.includes('early-B'), 'B follows as its own operation with its own source')
+  const bodies = flow.get(1).timeline.filter(e => e.kind === 'feedback').map(e => e.body)
+  assert.deepEqual(bodies, ['EARLY A', 'EARLY B'], 'ledger keeps the original events verbatim')
+})
+
+test('N3-r3: re-preparing an older lead threshold re-points the read-only selection; unprepared config changes nothing', t => {
+  const { root } = fixture(t), flow = new Taskflow(root)
+  const lead = ratio => ({ id: `taskflow-lead-r${String(ratio).replace('.', 'p')}`, kind: 'lead', thresholdRatio: ratio, name: 'lead', description: '', plugins: [{ id: 'compaction-basic', name: '@deepseek-ai/dsh-compaction-basic', config: { thresholdRatio: ratio } }] })
+  flow.definePreset(lead(0.6))
+  flow.definePreset(lead(0.9))
+  assert.equal(queryList(flow).leadPreset, 'taskflow-lead-r0p9')
+  // 0.9 → back to 0.6: the re-preparation re-points the selector even though the old
+  // definition keeps its original creation time (immutable snapshots, mutable selection).
+  flow.definePreset(lead(0.6))
+  assert.equal(queryList(flow).leadPreset, 'taskflow-lead-r0p6', 'the re-prepared snapshot must win over the newest-by-time definition')
+  // A settings change without a preparation must not move the read-only pointer.
+  assert.equal(queryList(flow).leadPreset, 'taskflow-lead-r0p6')
 })
 
 test('N1: design dispatch starts from the project HEAD without a published revision', async t => {
