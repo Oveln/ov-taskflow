@@ -11,8 +11,6 @@ window.__ModuleLoader__.load({
     const ROLES = [
       { key: 'design', label: '设计', hint: '读代码、出设计文档' },
       { key: 'implement', label: '实施', hint: '在任务 worktree 里写代码' },
-      { key: 'review-a', label: '审核 A', hint: '第一条审核线' },
-      { key: 'review-b', label: '审核 B', hint: '第二条审核线' },
     ]
 
     const styles = {
@@ -20,7 +18,7 @@ window.__ModuleLoader__.load({
       intro: { color: 'var(--dsw-alias-label-secondary)', fontSize: '13px', lineHeight: '1.6', margin: 0 },
       card: {
         border: '1px solid var(--dsw-alias-border-l1)',
-        borderRadius: '10px',
+        borderRadius: '6px',
         background: 'var(--dsw-alias-bg-layer-1)',
         padding: '14px 16px',
         display: 'flex',
@@ -30,7 +28,7 @@ window.__ModuleLoader__.load({
       cardHead: { display: 'flex', alignItems: 'baseline', gap: '8px' },
       roleName: { color: 'var(--dsw-alias-label-primary)', fontSize: '14px', fontWeight: 600 },
       roleHint: { color: 'var(--dsw-alias-label-secondary)', fontSize: '12px' },
-      grid: { display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: '10px' },
+      grid: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: '10px' },
       field: { display: 'flex', flexDirection: 'column', gap: '4px', minWidth: 0 },
       fieldLabel: { color: 'var(--dsw-alias-label-secondary)', fontSize: '12px' },
       select: {
@@ -46,6 +44,20 @@ window.__ModuleLoader__.load({
       status: { fontSize: '12px', color: 'var(--dsw-alias-label-secondary)' },
       error: { fontSize: '12px', color: 'var(--dsw-alias-state-error-primary)' },
       ok: { fontSize: '12px', color: 'var(--dsw-alias-state-success-primary)' },
+    }
+
+    function ThresholdField(props) {
+      const { value, disabled, onCommit } = props
+      const [draft, setDraft] = React.useState(Number(value ?? 0.8))
+      React.useEffect(() => setDraft(Number(value ?? 0.8)), [value])
+      const commit = () => {
+        if (Number.isFinite(draft) && draft >= 0.2 && draft <= 0.95) onCommit(draft)
+      }
+      return h('label', { style: styles.field },
+        h('span', { style: styles.fieldLabel }, '自动压缩阈值'),
+        h('input', { type: 'range', min: 0.2, max: 0.95, step: 0.05, value: draft, disabled, 'aria-label': '自动压缩阈值', onChange: event => setDraft(Number(event.target.value)), onBlur: commit }),
+        h('span', { style: styles.status }, Math.round(draft * 100) + '%'),
+      )
     }
 
     /**
@@ -70,7 +82,7 @@ window.__ModuleLoader__.load({
        * (no matching option) while the saved config still held the stale id,
        * and the next dispatch would fail at `llm.resolveCallConfig`.
        */
-      const changeProvider = (next) => onChange(role.key, { provider: next, model: '', reasoningEffort: '' })
+      const changeProvider = (next) => onChange(role.key, { ...value, provider: next, model: '', reasoningEffort: '' })
 
       /**
        * Switch model and drop an effort the new model does not offer.
@@ -127,16 +139,35 @@ window.__ModuleLoader__.load({
               efforts.map((effort) => h('option', { key: effort.id, value: effort.id }, effort.name || effort.id)),
             ),
           ),
+          h(ThresholdField, { value: value.thresholdRatio, disabled, onCommit: ratio => onChange(role.key, { ...value, thresholdRatio: ratio }) }),
         ),
       )
     }
 
-    /** The Settings page: four role rows plus a short explanation of when a save applies. */
+    function reviewerDraftError(reviewers) {
+      if (!Array.isArray(reviewers) || reviewers.length < 1 || reviewers.length > 8) return '审核者总数必须为 1–8 位'
+      const ids = reviewers.map(reviewer => reviewer?.id)
+      if (ids.some(id => typeof id !== 'string' || !/^[a-z][a-z0-9-]{0,31}$/.test(id))) return '审核者 id 必须为 1–32 位小写字母、数字或连字符，且以字母开头'
+      if (new Set(ids).size !== ids.length) return '审核者 id 不能重复'
+      const enabled = reviewers.filter(reviewer => reviewer.enabled !== false)
+      if (enabled.length < 1 || enabled.length > 8) return '启用的审核者必须为 1–8 位'
+      for (const reviewer of reviewers) {
+        if (typeof (reviewer.name ?? '') !== 'string' || reviewer.name.length > 120) return '审核者名称最多 120 个字符'
+        if (typeof (reviewer.focus ?? '') !== 'string' || reviewer.focus.length > 200) return '审核侧重最多 200 个字符'
+        const ratio = reviewer.thresholdRatio ?? 0.8
+        if (typeof ratio !== 'number' || !Number.isFinite(ratio) || ratio < 0.2 || ratio > 0.95) return '自动压缩阈值必须介于 20% 和 95%'
+      }
+      return null
+    }
+
+    /** Role routes, dynamic reviewer roster and compression timing. */
     function TaskflowRolesSection(props) {
       const ctx = props.ctx
       const [state, setState] = React.useState({ status: 'loading', error: null, catalog: null, catalogError: null, form: null })
       const [saving, setSaving] = React.useState(false)
       const [notice, setNotice] = React.useState(null)
+      const [reviewerDraft, setReviewerDraft] = React.useState([])
+      const [reviewerDirty, setReviewerDirty] = React.useState(false)
 
       React.useEffect(() => {
         let live = true
@@ -180,6 +211,15 @@ window.__ModuleLoader__.load({
           const sync = () => {
             if (!live) return
             const snapshot = form.getSnapshot()
+            // `configForms.get` hands out a controller for any namespace, so a
+            // missing form is not the only failure: the Host serves the mirror
+            // without our row and the snapshot stays 'unavailable' forever. The
+            // saved values cannot render and every save would fail, so surface
+            // the state instead of a blank form.
+            if (snapshot.status === 'unavailable') {
+              setState({ status: 'error', error: '设置命名空间 "taskflow-roles" 未被宿主提供：确认插件配置行（cordis.patch.yml 的 taskflow-roles 行）已启用', catalog, form: null })
+              return
+            }
             setState({ status: 'ready', error: null, catalog, catalogError, form, snapshot })
           }
           sync()
@@ -198,6 +238,12 @@ window.__ModuleLoader__.load({
         }
       }, [ctx])
 
+      const storedReviewers = state.snapshot?.value?.reviewers
+      const reviewerSignature = JSON.stringify(storedReviewers ?? [])
+      React.useEffect(() => {
+        if (!reviewerDirty && Array.isArray(storedReviewers)) setReviewerDraft(storedReviewers.map(reviewer => ({ ...reviewer })))
+      }, [reviewerSignature, reviewerDirty])
+
       if (state.status === 'loading') return h('p', { style: styles.intro }, '正在读取模型目录…')
       if (state.status === 'error') return h('p', { style: styles.error }, state.error)
 
@@ -205,15 +251,44 @@ window.__ModuleLoader__.load({
       const snapshot = state.snapshot
       const values = snapshot?.value ?? {}
       const writable = snapshot?.writable !== false
+      const reviewerRows = reviewerDirty ? reviewerDraft : (Array.isArray(storedReviewers) ? storedReviewers : reviewerDraft)
+      const changeReviewer = (index, patch) => {
+        const next = reviewerRows.map((reviewer, i) => i === index ? { ...reviewer, ...patch } : reviewer)
+        setReviewerDraft(next)
+        setReviewerDirty(true)
+      }
+      const addReviewer = () => {
+        if (reviewerRows.length >= 8) return
+        let suffix = 1
+        while (reviewerRows.some(reviewer => reviewer.id === 'reviewer-' + suffix)) suffix++
+        const route = reviewerRows[0] ?? {}
+        setReviewerDraft([...reviewerRows, { id: 'reviewer-' + suffix, name: '审核者 ' + suffix, focus: '', enabled: true, provider: route.provider ?? '', model: '', reasoningEffort: '', thresholdRatio: 0.8 }])
+        setReviewerDirty(true)
+      }
+      const removeReviewer = index => {
+        if (reviewerRows.length <= 1) return
+        setReviewerDraft(reviewerRows.filter((_, i) => i !== index))
+        setReviewerDirty(true)
+      }
+      const saveReviewers = async () => {
+        const error = reviewerDraftError(reviewerRows)
+        if (error) { setNotice({ kind: 'error', text: error }); return }
+        const ok = await onChange('reviewers', reviewerRows)
+        if (ok) { setReviewerDraft(reviewerRows.map(reviewer => ({ ...reviewer }))); setReviewerDirty(false) }
+      }
 
       const onChange = async (roleKey, next) => {
         setSaving(true)
         setNotice(null)
         try {
           const ok = await form.set(roleKey, next)
+          const successText = roleKey === 'reviewers'
+            ? '已保存；只影响之后的新审核轮，进行中的审核保留快照'
+            : roleKey === 'lead' ? '已保存；对之后新建的主 Session 生效' : '已保存；对下一次角色派发生效'
           setNotice(ok === false
             ? { kind: 'error', text: '保存失败：配置已被其他窗口改动，请重试' }
-            : { kind: 'ok', text: '已保存，下一次派发生效' })
+            : { kind: 'ok', text: successText })
+          return ok !== false
         } catch (error) {
           setNotice({ kind: 'error', text: `保存失败：${String(error?.message ?? error)}` })
         } finally {
@@ -223,7 +298,7 @@ window.__ModuleLoader__.load({
 
       return h('div', { style: styles.page },
         h('p', { style: styles.intro },
-          '把已配置好的模型分配给四个角色。保存后对当前会话的下一次派发生效，不需要新建会话或重启。',
+          '配置设计、实施和审核模型路线及压缩阈值。审核名单只影响之后的新审核轮；现有任务继续使用发布时保存的审核快照。',
         ),
         ROLES.map((role) => h(RoleCard, {
           key: role.key,
@@ -233,16 +308,340 @@ window.__ModuleLoader__.load({
             provider: values[role.key]?.provider ?? '',
             model: values[role.key]?.model ?? '',
             reasoningEffort: values[role.key]?.reasoningEffort ?? '',
+            thresholdRatio: values[role.key]?.thresholdRatio ?? 0.8,
           },
           disabled: saving || !writable,
           onChange,
         })),
+        h('section', { style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
+          h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px' } },
+            h('strong', null, '动态审核者'),
+            h('button', { type: 'button', style: styles.select, disabled: saving || !writable || reviewerRows.length >= 8, onClick: addReviewer }, '添加审核者'),
+          ),
+          h('p', { style: styles.status }, '每轮审核名单在发布时固定。修改全局名单不会改变进行中的审核。'),
+          reviewerRows.map((reviewer, index) => h('div', { key: reviewer.id + ':' + index, style: { padding: '10px 0', borderBottom: '1px solid var(--dsw-alias-border-l1)' } },
+            h('div', { style: styles.grid },
+              h('label', { style: styles.field }, h('span', { style: styles.fieldLabel }, '稳定 ID'), h('input', { style: styles.select, value: reviewer.id ?? '', disabled: saving || !writable, onChange: event => changeReviewer(index, { id: event.target.value }) })),
+              h('label', { style: styles.field }, h('span', { style: styles.fieldLabel }, '名称'), h('input', { style: styles.select, value: reviewer.name ?? '', disabled: saving || !writable, onChange: event => changeReviewer(index, { name: event.target.value }) })),
+              h('label', { style: styles.field }, h('span', { style: styles.fieldLabel }, '审核侧重'), h('input', { style: styles.select, value: reviewer.focus ?? '', disabled: saving || !writable, onChange: event => changeReviewer(index, { focus: event.target.value }) })),
+              h('label', { style: { ...styles.field, flexDirection: 'row', alignItems: 'center', gap: '8px' } }, h('input', { type: 'checkbox', checked: reviewer.enabled !== false, disabled: saving || !writable, onChange: event => changeReviewer(index, { enabled: event.target.checked }) }), h('span', { style: styles.fieldLabel }, '启用')),
+            ),
+            h(RoleCard, {
+              role: { key: 'reviewer-' + index, label: reviewer.name || reviewer.id, hint: '独立审核线路' },
+              catalog: state.catalog,
+              value: { provider: reviewer.provider ?? '', model: reviewer.model ?? '', reasoningEffort: reviewer.reasoningEffort ?? '', thresholdRatio: reviewer.thresholdRatio ?? 0.8 },
+              disabled: saving || !writable,
+              onChange: (_key, next) => changeReviewer(index, next),
+            }),
+            h('button', { type: 'button', style: tabStyle(false), disabled: saving || !writable || reviewerRows.length <= 1, onClick: () => removeReviewer(index) }, '移除审核者'),
+          )),
+          h('button', { type: 'button', style: tabStyle(false), disabled: saving || !writable || !reviewerDirty, onClick: saveReviewers }, '保存审核名单'),
+        ),
+        h('section', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
+          h('strong', null, '主 Session'),
+          h(ThresholdField, { value: values.lead?.thresholdRatio ?? 0.6, disabled: saving || !writable, onCommit: ratio => onChange('lead', { ...values.lead, thresholdRatio: ratio }) }),
+          h('p', { style: styles.status }, '仅对之后新建的主 Session 生效；现有 Session 保留原阈值。'),
+        ),
         notice === null ? null : h('p', { style: notice.kind === 'ok' ? styles.ok : styles.error }, notice.text),
         state.catalog === null
           ? h('p', { style: styles.status },
             '模型目录不可用，只能显示已保存的值。'
             + (state.catalogError === null || state.catalogError === undefined ? '' : `（${state.catalogError}）`))
           : null,
+      )
+    }
+
+    /**
+     * The installed Host only exposes a Remote namespace to a page after a
+     * client contribution mounts it (`ctx.remote.$mount` — the step every
+     * generated `<pkg>/remote` module performs for shipped packages). Static
+     * assemblies never mount a plugin's own Host service, so `remote.taskflow`
+     * does not exist until this descriptor group is mounted. Hand-written to
+     * the shape `dsh-typert-registry#validateInvocation` and the gateway's
+     * `requireStrictInputs` accept: strict codecs carry a `create` factory and
+     * a type symbol. The client invoke path places arguments by wire name and
+     * never parses them locally — real request validation happens on the Host
+     * (SRC `src-json` codec), so the local factories only enforce JSON shape.
+     */
+    const TASKFLOW_REMOTE_CONTRIBUTION = {
+      package: 'ov-taskflow',
+      descriptors: [{
+        id: 'ov-taskflow#taskflow/query',
+        service: 'taskflow',
+        namespace: 'taskflow',
+        method: 'query',
+        invocation: { kind: 'direct' },
+        parameters: [{
+          name: 'request',
+          wire: 'request',
+          source: 'json',
+          codec: {
+            mode: 'strict',
+            typeSymbol: 'ov-taskflow/types#TaskflowQueryRequest',
+            create: () => ({ parse(value) {
+              if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new TypeError('taskflow/query 请求必须是对象')
+              return value
+            } }),
+          },
+        }],
+        result: {
+          mode: 'strict',
+          typeSymbol: 'ov-taskflow/types#TaskflowQueryResult',
+          create: () => ({ parse(value) { return value } }),
+        },
+      }],
+    }
+
+    let remoteReady = null
+
+    async function taskflowQuery(ctx, workspaceId, params = {}) {
+      if (remoteReady !== null) await remoteReady
+      const remote = ctx?.get?.('remote')
+      const api = remote?.taskflow
+      if (!api || typeof api.query !== 'function') throw new Error('Host 未注册 taskflow.query Remote 服务')
+      const response = await api.query({ workspaceId, ...params })
+      if (!response?.ok) throw new Error(response?.error?.message ?? 'Taskflow 查询请求被拒绝')
+      if (!response.value?.ok) throw new Error(response.value?.error ?? 'Taskflow 查询失败')
+      return response.value
+    }
+
+    function TaskflowBoardSection(props) {
+      const ctx = props.ctx
+      const [workspaces, setWorkspaces] = React.useState([])
+      const [workspaceId, setWorkspaceId] = React.useState('')
+      const [workspaceError, setWorkspaceError] = React.useState(null)
+      const [board, setBoard] = React.useState({ status: 'loading', error: null, tasks: [] })
+      const [view, setView] = React.useState('issues')
+      const [listView, setListView] = React.useState('issues')
+      const [search, setSearch] = React.useState('')
+      const [statusFilter, setStatusFilter] = React.useState('all')
+      const [detail, setDetail] = React.useState({ status: 'idle', task: null, error: null })
+      const [detailTab, setDetailTab] = React.useState('overview')
+      const [revision, setRevision] = React.useState('')
+      const [files, setFiles] = React.useState([])
+      const [selectedPath, setSelectedPath] = React.useState('')
+      const [diff, setDiff] = React.useState({ status: 'idle', value: null, error: null })
+      const [artifactNotice, setArtifactNotice] = React.useState(null)
+
+      const tabStyle = active => ({ padding: '7px 10px', border: '1px solid var(--dsw-alias-border-l1)', borderRadius: '4px', color: 'var(--dsw-alias-label-primary)', background: active ? 'var(--dsw-alias-bg-layer-2)' : 'transparent', cursor: 'pointer' })
+      const rowStyle = { display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) auto auto', gap: '12px', alignItems: 'center', width: '100%', padding: '10px 4px', border: 0, borderBottom: '1px solid var(--dsw-alias-border-l1)', color: 'var(--dsw-alias-label-primary)', background: 'transparent', textAlign: 'left', cursor: 'pointer' }
+      const quiet = { color: 'var(--dsw-alias-label-secondary)', fontSize: '12px' }
+      const meta = { color: 'var(--dsw-alias-label-secondary)', fontSize: '12px', whiteSpace: 'nowrap' }
+
+      React.useEffect(() => {
+        let live = true
+        try {
+          const list = ctx?.get?.('workspaces')?.list
+          if (!list || typeof list.getSnapshot !== 'function') {
+            setWorkspaceError('Host 未提供工作区目录')
+            return
+          }
+          const sync = () => {
+            if (!live) return
+            const items = list.getSnapshot()?.items ?? []
+            setWorkspaces(items)
+            setWorkspaceId(current => items.some(item => item.workspaceId === current) ? current : (items[0]?.workspaceId ?? ''))
+          }
+          sync()
+          const dispose = list.subscribe(sync)
+          return () => {
+            live = false
+            if (typeof dispose === 'function') dispose()
+          }
+        } catch (error) {
+          setWorkspaceError(String(error?.message ?? error))
+        }
+      }, [ctx])
+
+      const refresh = async id => {
+        if (!id) return
+        setBoard({ status: 'loading', error: null, tasks: [] })
+        try {
+          const result = await taskflowQuery(ctx, id)
+          setBoard({ status: 'ready', error: null, tasks: result.tasks ?? [], project: result.workspace })
+        } catch (error) {
+          setBoard({ status: 'error', error: String(error?.message ?? error), tasks: [] })
+        }
+      }
+
+      React.useEffect(() => {
+        let live = true
+        if (!workspaceId) {
+          setBoard({ status: 'empty', error: null, tasks: [] })
+          return () => { live = false }
+        }
+        setBoard({ status: 'loading', error: null, tasks: [] })
+        taskflowQuery(ctx, workspaceId).then(result => {
+          if (live) setBoard({ status: 'ready', error: null, tasks: result.tasks ?? [], project: result.workspace })
+        }).catch(error => {
+          if (live) setBoard({ status: 'error', error: String(error?.message ?? error), tasks: [] })
+        })
+        return () => { live = false }
+      }, [ctx, workspaceId])
+
+      React.useEffect(() => {
+        let live = true
+        const task = detail.task
+        if (!task || !task.pr?.revisions?.length || !revision) {
+          setFiles([])
+          setSelectedPath('')
+          setDiff({ status: 'idle', value: null, error: null })
+          return () => { live = false }
+        }
+        setFiles([])
+        setSelectedPath('')
+        setDiff({ status: 'idle', value: null, error: null })
+        taskflowQuery(ctx, workspaceId, { taskId: task.id, revision: Number(revision) }).then(result => {
+          if (live) setFiles(result.files ?? [])
+        }).catch(error => {
+          if (live) setDiff({ status: 'error', value: null, error: String(error?.message ?? error) })
+        })
+        return () => { live = false }
+      }, [ctx, workspaceId, detail.task?.id, revision])
+
+      const openTask = async (id, sourceView) => {
+        setListView(sourceView)
+        setView('detail')
+        setDetail({ status: 'loading', task: null, error: null })
+        setDetailTab('overview')
+        setRevision('')
+        try {
+          const result = await taskflowQuery(ctx, workspaceId, { taskId: id })
+          const task = result.task
+          setDetail({ status: 'ready', task, error: null })
+          const latest = task.pr?.revisions?.at(-1)
+          setRevision(latest ? String(latest.index) : '')
+        } catch (error) {
+          setDetail({ status: 'error', task: null, error: String(error?.message ?? error) })
+        }
+      }
+
+      const openDiff = async path => {
+        if (!detail.task || !revision) return
+        setSelectedPath(path)
+        setDiff({ status: 'loading', value: null, error: null })
+        try {
+          const value = await taskflowQuery(ctx, workspaceId, { taskId: detail.task.id, revision: Number(revision), path })
+          setDiff({ status: 'ready', value, error: null })
+        } catch (error) {
+          setDiff({ status: 'error', value: null, error: String(error?.message ?? error) })
+        }
+      }
+
+      const openArtifact = async artifact => {
+        try {
+          // Native file opening is a Session Remote endpoint, not a client
+          // service: `fileActions` only saves browser blobs, and the open-in-app
+          // plugin exposes its path controls through slot faces no settings
+          // section can consume. The Host enforces its own workspace-scoped
+          // authorization before handing the path to the OS opener.
+          const remote = ctx?.get?.('remote')
+          const session = remote?.session
+          if (!session || typeof session.openWorkspacePath !== 'function') throw new Error('宿主未提供本机打开服务')
+          const result = await session.openWorkspacePath({ path: artifact.path })
+          if (!result?.ok) throw new Error(result?.error?.message ?? '无法打开本地产物')
+          setArtifactNotice(null)
+        } catch (error) {
+          setArtifactNotice(String(error?.message ?? error))
+        }
+      }
+
+      const visibleTasks = board.tasks.filter(task => {
+        if (view === 'prs' && !task.revisions) return false
+        if (statusFilter !== 'all' && task.status !== statusFilter) return false
+        const needle = search.trim().toLocaleLowerCase()
+        return !needle || String(task.title ?? '').toLocaleLowerCase().includes(needle) || String(task.id).includes(needle)
+      })
+      const workspacesList = h('label', { style: styles.field },
+        h('span', { style: styles.fieldLabel }, '项目'),
+        h('select', { style: styles.select, value: workspaceId, onChange: event => { setWorkspaceId(event.target.value); setDetail({ status: 'idle', task: null, error: null }); setView('issues') } },
+          workspaces.map(item => h('option', { key: item.workspaceId, value: item.workspaceId }, item.title || item.path || item.workspaceId)),
+        ),
+      )
+
+      if (workspaceError) return h('div', { style: styles.page }, h('p', { style: styles.error }, workspaceError))
+      if (!workspaces.length && board.status !== 'loading') return h('div', { style: styles.page }, h('p', { style: styles.status }, '没有可用的 DSH 工作区'))
+
+      if (view !== 'detail') {
+        return h('div', { style: styles.page },
+          workspacesList,
+          h('div', { style: { display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' } },
+            h('div', { role: 'tablist', style: { display: 'flex', gap: '6px' } },
+              h('button', { type: 'button', role: 'tab', 'aria-selected': view === 'issues', style: tabStyle(view === 'issues'), onClick: () => setView('issues') }, 'Issues'),
+              h('button', { type: 'button', role: 'tab', 'aria-selected': view === 'prs', style: tabStyle(view === 'prs'), onClick: () => setView('prs') }, 'PRs'),
+            ),
+            h('input', { style: styles.select, type: 'search', placeholder: '搜索任务', value: search, onChange: event => setSearch(event.target.value) }),
+            h('select', { style: styles.select, value: statusFilter, onChange: event => setStatusFilter(event.target.value), 'aria-label': '按状态筛选' },
+              h('option', { value: 'all' }, '所有状态'),
+              ['implement', 'review', 'changes_requested', 'checks', 'ready', 'paused', 'done', 'closed', 'legacy'].map(value => h('option', { key: value, value }, value)),
+            ),
+            h('button', { type: 'button', style: tabStyle(false), onClick: () => refresh(workspaceId) }, '刷新'),
+          ),
+          board.status === 'loading' ? h('p', { style: styles.status }, '正在读取本地任务…') : null,
+          board.status === 'error' ? h('p', { style: styles.error }, board.error) : null,
+          board.status === 'ready' && visibleTasks.length === 0 ? h('p', { style: styles.status }, '没有符合条件的任务') : null,
+          board.status === 'ready' ? h('div', { role: 'list', 'aria-label': view === 'issues' ? 'Issues' : 'Pull requests' },
+            visibleTasks.map(task => h('button', { key: task.id, type: 'button', role: 'listitem', style: rowStyle, onClick: () => openTask(task.id, view) },
+              h('span', null, h('strong', null, task.title), h('span', { style: { ...quiet, display: 'block' } }, 'Issue #' + task.id)),
+              h('span', { style: meta }, task.status),
+              h('span', { style: meta }, task.revisions ? 'PR #' + task.id + ' · ' + task.revisions + ' 版' : '无 PR'),
+            )),
+          ) : null,
+        )
+      }
+
+      const task = detail.task
+      const currentRevision = task?.pr?.revisions?.find(item => item.index === Number(revision))
+      const overview = task ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '14px' } },
+        h('section', null, h('h3', { style: styles.roleName }, task.title), h('p', { style: styles.intro }, task.description || '没有描述'), h('p', { style: quiet }, '状态：' + task.status)),
+        h('section', null, h('strong', null, '验收标准'), task.acceptance?.length ? h('ul', null, task.acceptance.map((line, index) => h('li', { key: index }, line))) : h('p', { style: quiet }, '未设置')),
+        currentRevision ? h('section', null,
+          h('strong', null, '审核与检查'),
+          h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px', marginTop: '8px' } },
+            currentRevision.reviewers.map(reviewer => {
+              const review = currentRevision.reviews.find(item => item.reviewerId === reviewer.id)
+              return h('div', { key: reviewer.id, style: { display: 'flex', justifyContent: 'space-between', gap: '12px' } },
+                h('span', null, reviewer.name || reviewer.id), h('span', { style: quiet }, review?.verdict || '待审核'))
+            }),
+            currentRevision.checks.map((check, index) => h('div', { key: check.name + index, style: { display: 'flex', justifyContent: 'space-between', gap: '12px' } },
+              h('span', null, check.name), h('span', { style: quiet }, check.exitCode === 0 ? '通过' : '失败 (' + check.exitCode + ')'))),
+          ),
+        ) : null,
+      ) : null
+      const timeline = task ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
+        task.timeline.length ? task.timeline.map((event, index) => h('div', { key: event.id || event.at + index, style: { display: 'grid', gridTemplateColumns: '150px minmax(0, 1fr)', gap: '12px', padding: '8px 0', borderBottom: '1px solid var(--dsw-alias-border-l1)' } },
+          h('span', { style: quiet }, event.at || ''), h('span', null, (event.kind || 'activity') + ': ' + (event.text || '')))) : h('p', { style: quiet }, '暂无活动')) : null
+      const changes = task?.pr?.revisions?.length ? h('div', { style: { display: 'grid', gridTemplateColumns: 'minmax(180px, 0.35fr) minmax(0, 1fr)', gap: '16px', minHeight: '280px' } },
+        h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px', minWidth: 0 } },
+          h('label', { style: styles.field }, h('span', { style: styles.fieldLabel }, 'PR 版本'),
+            h('select', { style: styles.select, value: revision, onChange: event => setRevision(event.target.value) }, task.pr.revisions.map(item => h('option', { key: item.index, value: String(item.index) }, 'r' + item.index + ' · ' + String(item.head).slice(0, 8)))),
+          ),
+          files.map(file => h('button', { key: file.path, type: 'button', style: { ...rowStyle, gridTemplateColumns: 'minmax(0,1fr) auto', padding: '7px 2px' }, onClick: () => openDiff(file.path) },
+            h('span', null, file.path, file.previousPath ? h('span', { style: { ...quiet, display: 'block' } }, '来自 ' + file.previousPath) : null), h('span', { style: quiet }, file.status))),
+          currentRevision?.artifacts?.length ? h('section', null, h('strong', null, '本地验收产物'), currentRevision.artifacts.map(item => h('button', { key: item.id, type: 'button', style: { ...rowStyle, gridTemplateColumns: 'minmax(0,1fr) auto' }, onClick: () => openArtifact(item) }, h('span', null, item.label), h('span', { style: quiet }, item.size + ' B')))) : null,
+          artifactNotice ? h('p', { style: styles.error }, artifactNotice) : null,
+        ),
+        h('div', { style: { minWidth: 0, overflow: 'auto' } },
+          diff.status === 'loading' ? h('p', { style: styles.status }, '正在读取固定版本 diff…') : null,
+          diff.status === 'error' ? h('p', { style: styles.error }, diff.error) : null,
+          diff.status === 'ready' ? h('div', null,
+            h('p', { style: quiet }, (diff.value.kind || 'text') + (diff.value.reason ? ' · ' + diff.value.reason : '') + ' · ' + String(diff.value.head).slice(0, 8)),
+            diff.value.kind === 'text' ? h('pre', { style: { margin: 0, padding: '10px', border: '1px solid var(--dsw-alias-border-l1)', borderRadius: '4px', maxHeight: '60vh', overflow: 'auto', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', fontSize: '12px', color: 'var(--dsw-alias-label-primary)' } }, diff.value.patch) : null,
+          ) : h('p', { style: styles.status }, selectedPath ? '选择文件后显示 diff' : '选择变更文件'),
+        ),
+      ) : h('p', { style: styles.status }, '此 Issue 尚无 PR 版本')
+
+      return h('div', { style: styles.page },
+        workspacesList,
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
+          h('button', { type: 'button', style: tabStyle(false), onClick: () => { setView(listView); setDetail({ status: 'idle', task: null, error: null }) } }, '返回列表'),
+          h('div', { role: 'tablist', style: { display: 'flex', gap: '6px' } },
+            [['overview', '概览'], ['timeline', '活动'], ['changes', '变更']].map(([id, label]) => h('button', { key: id, type: 'button', role: 'tab', 'aria-selected': detailTab === id, style: tabStyle(detailTab === id), onClick: () => setDetailTab(id) }, label)),
+          ),
+        ),
+        detail.status === 'loading' ? h('p', { style: styles.status }, '正在读取任务详情…') : null,
+        detail.status === 'error' ? h('p', { style: styles.error }, detail.error) : null,
+        detail.status === 'ready' ? (detailTab === 'overview' ? overview : detailTab === 'timeline' ? timeline : changes) : null,
       )
     }
 
@@ -254,11 +653,35 @@ window.__ModuleLoader__.load({
       // (`cordis/lib/index.js:1257`). The shipped settings pages declare the
       // same pair (`dsh-client-ui-settings-subagent`: `['slots','locale',
       // 'remote','remote.session','configForms']`), so this mirrors them.
-      inject: ['slots', 'remote', 'remote.session', 'configForms'],
+      // `remote.taskflow` becomes readable only once the contribution below
+      // mounts the namespace; `workspaces` drives the board's project picker.
+      inject: ['slots', 'remote', 'remote.session', 'remote.taskflow', 'configForms', 'workspaces'],
       apply(ctx) {
-        // The section component receives the client context as a prop so it can
+        // The section components receive the client context as a prop so they can
         // reach `configForms` and `remote` without a global.
         const Section = (ownerProps) => h(TaskflowRolesSection, { ...ownerProps, ctx })
+        const Board = (ownerProps) => h(TaskflowBoardSection, { ...ownerProps, ctx })
+        // Mount the taskflow Remote namespace for this page's lifetime. A plugin
+        // rebuild re-registers the identical descriptors; the registry rejects a
+        // duplicate package, and the surviving registration serves the same
+        // endpoint, so a rejected remount is not an error for callers.
+        remoteReady = (async () => {
+          try {
+            const dispose = await ctx.remote.$mount(TASKFLOW_REMOTE_CONTRIBUTION)
+            ctx.effect(() => dispose, 'taskflow: remote namespace')
+            return null
+          } catch (error) {
+            const api = ctx?.get?.('remote')?.taskflow
+            if (api && typeof api.query === 'function') return null
+            return error
+          }
+        })()
+        ctx.slots.inject('settings.section', () => ctx.slots.register({
+          name: 'settings.section',
+          id: 'taskflow-board',
+          order: 20,
+          label: 'Taskflow',
+        }, Board))
         ctx.slots.inject('settings.section', () => ctx.slots.register({
           name: 'settings.section',
           id: 'taskflow-roles',

@@ -50,7 +50,9 @@ const results = {}
 const check = (name, condition, detail) => { results[name] = condition ? 'ok' : `FAIL: ${detail}`; if (!condition) process.exitCode = 1 }
 
 // ---- imports under real peer resolution ----
+console.log('PROBE_STAGE imports:start')
 const roles = await import(lib('roles.js'))
+console.log('PROBE_STAGE imports:roles')
 check('roles.apply', typeof roles.apply === 'function')
 const { Config } = await import(lib('config.js'))
 const { buildPresetDefinition, roleKind } = await import(lib('compaction.js'))
@@ -88,10 +90,12 @@ let inboxState = inboxProjectionDefinition.init()
 const inboxEvents = []
 const inbox = new ReactLoopInbox(() => inboxState, { append(type, data) { const event = { seq: inboxEvents.length + 1, type, data, time: Date.now() }; inboxState = inboxProjectionDefinition.apply(inboxState, event); inboxEvents.push(event); return event } }, { emit() {} })
 
+console.log('PROBE_STAGE services:start')
 const services = {
   tools: { register(d) { toolsDefs.set(d.name, d); return () => {} } },
   commands: { register(d) { commandDefs.set(d.name, d); return () => {} } },
   workingDirectory: { async ensure() { return f.root } },
+  workspaceRegistry: { get(id) { return id === 'workspace-probe' ? { id, title: 'Probe project', path: f.root } : undefined } },
   llm: { async resolveCallConfig() {} },
   agentPresets: {
     presetForSession(session) { return session?.preset },
@@ -123,14 +127,36 @@ const services = {
 }
 const ctx = {
   get: key => services[key],
+  reflect: { provide(name, service) { services[name] = service } },
   effect: fn => fn(),
   on: (event, handler) => { lifecycle.handlers[event] = handler; return () => { delete lifecycle.handlers[event] } },
   logger: { info() {}, error(...args) { results['logger.error'] = args.join(' ').slice(0, 300) } },
 }
+console.log('PROBE_STAGE apply:start')
 await roles.apply(ctx, config)
+console.log('PROBE_STAGE apply:done')
 check('subagent.end.wired', typeof lifecycle.handlers['subagent/end'] === 'function')
 check('tools.registered', ['subagent_design', 'subagent_implement', 'subagent_review_a', 'subagent_review_b', 'taskflow'].every(n => toolsDefs.has(n)))
 check('commands.registered', commandDefs.has('taskflow'))
+console.log('PROBE_STAGE remote:import')
+const remoteMethods = (await import('@deepseek-ai/dsh-typert-protocol')).remoteMethods
+console.log('PROBE_STAGE remote:imported')
+const taskflowRemote = services.taskflow
+console.log('PROBE_STAGE remote:service', !!taskflowRemote)
+console.log('PROBE_STAGE remote:methods')
+// The installed `mark()` omits `exportName` when it equals the method name, so the
+// real marker is `{ method: 'query', invocation, resources }` — match on `method`.
+const remoteQuery = remoteMethods(taskflowRemote).find(method => method.method === 'query')
+console.log('PROBE_STAGE remote:method', JSON.stringify(remoteQuery && { method: remoteQuery.method, exportName: remoteQuery.exportName, invocation: remoteQuery.invocation, resources: Object.keys(remoteQuery.resources ?? {}) }))
+check('remote.query.registered', typeof taskflowRemote?.query === 'function'
+  && remoteQuery?.invocation?.kind === 'direct'
+  && remoteQuery?.resources?.workspace?.({ workspaceId: 'workspace-probe' }) === 'workspace-probe')
+console.log('PROBE_STAGE remote:query')
+const remoteQueryResult = taskflowRemote?.query({ workspaceId: 'workspace-probe', repo: 'C:/outside' })
+console.log('PROBE_STAGE remote:query-result', JSON.stringify(remoteQueryResult))
+check('remote.query.workspace-scoped', remoteQueryResult?.ok === true && remoteQueryResult.workspace?.id === 'workspace-probe' && remoteQueryResult.tasks?.length === 0)
+const remoteQueryDenied = taskflowRemote?.query({ workspaceId: 'unlisted', repo: f.root })
+check('remote.query.rejects-unlisted', remoteQueryDenied?.ok === false)
 
 const taskflow = toolsDefs.get('taskflow')
 const call = async (args, agent = parent) => taskflow.execute(args, { agent, signal })
@@ -236,6 +262,7 @@ const rebuiltTools = new Map(), rebuiltCommands = new Map(), rebuiltRegistry = n
 registry.forEach((value, id) => rebuiltRegistry.set(id, value)) // the Host preset registry survives plugin rebuilds
 const rebuilt = {
   tools: { register(d) { rebuiltTools.set(d.name, d); return () => {} } },
+  workspaceRegistry: services.workspaceRegistry,
   commands: { register(d) { rebuiltCommands.set(d.name, d); return () => {} } },
   workingDirectory: { async ensure() { return f.root } },
   agentPresets: {
@@ -247,7 +274,19 @@ const rebuilt = {
   subagents: services.subagents,
 }
 const leadAgent = { id: 'new-lead', session: { id: 'new-lead', preset: latestLead } }
-await roles.apply({ get: key => rebuilt[key], effect: fn => fn(), on: () => () => {}, logger: { info() {}, error() {} } }, config)
+// cordis `Service` construction reads `ctx.reflect.provide` directly (not via get),
+// so every ctx handed to roles.apply needs its own reflect — same as the first ctx.
+await roles.apply({
+  get: key => rebuilt[key],
+  reflect: { provide(name, service) { rebuilt[name] = service } },
+  effect: fn => fn(),
+  on: () => () => {},
+  logger: { info() {}, error() {} },
+}, config)
+check('rebuilt.remote.service', typeof rebuilt.taskflow?.query === 'function')
+const rebuiltRemoteQuery = remoteMethods(rebuilt.taskflow).find(method => method.method === 'query')
+check('rebuilt.remote.marker', rebuiltRemoteQuery?.invocation?.kind === 'direct'
+  && rebuiltRemoteQuery?.resources?.workspace?.({ workspaceId: 'workspace-probe' }) === 'workspace-probe')
 // command path restores stored presets into the rebuilt registry before answering
 await rebuiltCommands.get('taskflow').handler({ agent: parent, rawInput: '', signal })
 const savedPresets = new Taskflow(f.root).store.read().presets
