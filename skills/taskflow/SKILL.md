@@ -115,7 +115,7 @@ taskflow publish <N> --input '{"branch":"task/xxx","base":"<base-sha>","head":"<
 
 **转给实施前先做事实验证**：findings 里的事实声明（文件、行号、行为）以 git / 运行时复核属实的才转，不实的记录并驳回该条。
 
-- 全部零 findings → 进 `ci`（有平台）或 `ready`（local）
+- 全部零 findings → 进必需检查（`checks`）：`requiredChecks` 每个名字真实执行通过后进 `ready`（local 无远端检查平台）
 - 任一有 findings → 回 `implement`，`round` 自增，把验证过的 findings 原文转给实施 agent
 
 审核结论由**绑定审核会话本人**通过 `taskflow` 工具 `review` 动作提交（reviewer id 从会话绑定推导，不接受调用方自报）：
@@ -141,7 +141,7 @@ taskflow publish <N> --input '{"branch":"task/xxx","base":"<base-sha>","head":"<
 
 ### ⑧ 起实例（硬停点）
 
-审核与 CI 都过了，**协调者自己起实例**，不派子 agent。
+审核与必需检查都过了（任务进入 `ready`），**协调者自己起实例**，不派子 agent。
 
 要求：
 
@@ -156,7 +156,7 @@ taskflow publish <N> --input '{"branch":"task/xxx","base":"<base-sha>","head":"<
 
 ### ⑨ 合并
 
-先给证据：验收逐项对照、审核链、CI 输出、diff 摘要、实例验收结果。**单独**请求批准，沉默不算批准。
+先给证据：验收逐项对照、审核链、必需检查的真实输出（命令与退出码）、diff 摘要、实例验收结果。**单独**请求批准，沉默不算批准。
 
 CLI 的 `merge` 被有意拒绝：不能从任意 task set 绕过。合并仅在用户明确授权当前版本后由主 Session 执行；完成后关闭任务（`done`）并记录 journal。
 
