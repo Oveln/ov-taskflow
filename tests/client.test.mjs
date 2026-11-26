@@ -42,6 +42,7 @@ function createReactRuntime() {
   }
   return {
     react,
+    effects,
     async render(component, props) {
       stateCursor = 0
       effectCursor = 0
@@ -158,11 +159,17 @@ test('client module declares the services the pages read and mounts the taskflow
   await flush()
   assert.equal(mounted.length, 1, 'apply mounts the hand-written contribution once')
   assert.equal(mounted[0].package, 'ov-taskflow')
-  assert.equal(mounted[0].descriptors.length, 1)
-  assertMountableDescriptor(mounted[0].descriptors[0])
-  assert.equal(mounted[0].descriptors[0].namespace, 'taskflow')
-  assert.equal(mounted[0].descriptors[0].method, 'query')
-  assert.equal(mounted[0].descriptors[0].service, 'taskflow')
+  assert.equal(mounted[0].descriptors.length, 2, 'query AND prepare ride one mounted contribution')
+  for (const descriptor of mounted[0].descriptors) {
+    assertMountableDescriptor(descriptor)
+    assert.equal(descriptor.namespace, 'taskflow')
+    assert.equal(descriptor.service, 'taskflow')
+  }
+  const queryDescriptor = mounted[0].descriptors.find(d => d.method === 'query')
+  const prepareDescriptor = mounted[0].descriptors.find(d => d.method === 'prepare')
+  assert.ok(queryDescriptor && prepareDescriptor, 'both descriptors exist')
+  assert.match(queryDescriptor.id, /taskflow\/query$/)
+  assert.match(prepareDescriptor.id, /taskflow\/prepare$/)
   assert.equal(effects.length, 2, 'the mount disposer and the locale dictionaries ride the plugin lifetime')
 
   const registered = entries.filter(entry => entry.registered).map(entry => entry.registered)
@@ -313,4 +320,137 @@ test('main panel renders real taskflow query data: timeline bodies are visible a
   enText = treeText(tree)
   assert.ok(enText.includes('Refresh') && enText.includes('Issues'), 'the list view renders fully in the switched locale')
   assert.equal(enText.includes('刷新'), false, 'no zh label remains on the switched list view')
+})
+
+test('client prepares initial and newly observed workspace ids, and query waits for prepare', async t => {
+  const runtime = createReactRuntime()
+  const client = loadClient(runtime.react)
+  const prepareLog = [], queryLog = []
+  let releaseSecond
+  const secondGate = new Promise(resolve => { releaseSecond = resolve })
+  const subscribers = []
+  const items = [{ workspaceId: 'w1', title: '一' }, { workspaceId: 'w2', title: '二' }]
+  const list = {
+    getSnapshot: () => ({ items: [...items] }),
+    subscribe: fn => { subscribers.push(fn); return () => { subscribers.splice(subscribers.indexOf(fn), 1) } },
+  }
+  const registered = []
+  const ctx = {
+    locale: { register: () => () => {}, bind: () => key => key },
+    workspaces: { list },
+    remote: {
+      $mount: async () => () => {},
+      taskflow: {
+        async prepare(request) {
+          prepareLog.push(request.workspaceId)
+          if (request.workspaceId === 'w2') await secondGate
+          return { ok: true, value: { ok: true, ensured: [], leadPreset: null, alreadyReady: true } }
+        },
+        async query(request) {
+          queryLog.push(request.workspaceId)
+          return { ok: true, value: { ok: true, repo: 'r', count: 0, tasks: [], workspace: { id: request.workspaceId } } }
+        },
+      },
+      session: {},
+    },
+    slots: {
+      inject(name, registerFactory) { registerFactory() },
+      register: (options, component) => { registered.push({ registered: options, component }); return () => {} },
+    },
+    effect: fn => fn(),
+    get: name => name === 'remote' ? { taskflow: ctx.remote.taskflow, session: ctx.remote.session }
+      : name === 'workspaces' ? ctx.workspaces
+      : name === 'locale' ? ctx.locale
+      : undefined,
+  }
+  client.apply(ctx)
+  await flush()
+
+  const main = registered.find(entry => entry.registered.name === 'main')
+  assert.ok(main, 'the board is mounted')
+  const board = main.component
+  await runtime.render(board, { t: key => key })
+  await flush()
+  // A second pass runs the workspace effect with the synced selection (the stub never auto-rerenders).
+  await runtime.render(board, { t: key => key })
+  await flush()
+  assert.deepEqual([...prepareLog].sort(), ['w1', 'w2'], 'every snapshot workspace id is prepared once')
+  assert.deepEqual(queryLog, ['w1'], 'the selected workspace queries only after its own prepare settled (w2 stays gated)')
+
+  releaseSecond()
+  await flush()
+  assert.deepEqual([...prepareLog].sort(), ['w1', 'w2'], 'the gate release adds no duplicate prepares')
+
+  // A workspace observed later through the list subscription prepares exactly once.
+  items.push({ workspaceId: 'w3', title: '三' })
+  for (const notify of [...subscribers]) notify()
+  await flush()
+  assert.deepEqual([...prepareLog].sort(), ['w1', 'w2', 'w3'], 'the newly observed id prepares once')
+  for (const notify of [...subscribers]) notify()
+  await flush()
+  assert.deepEqual([...prepareLog].sort(), ['w1', 'w2', 'w3'], 're-syncing deduplicates prepares within the page lifecycle')
+
+  // The list subscription rides the component effect lifetime and disposes with it.
+  const disposable = runtime.effects.find(entry => typeof entry.cleanup === 'function' && entry.cleanup.length === 0)
+  assert.ok(disposable, 'the workspace effect registered a cleanup')
+  disposable.cleanup()
+  assert.equal(subscribers.length, 0, 'the list subscription is disposed with the effect')
+})
+
+test('a failed prepare surfaces a non-blocking hint and retries on the next list change', async t => {
+  const runtime = createReactRuntime()
+  const client = loadClient(runtime.react)
+  const prepareLog = [], queryLog = []
+  let failFirst = true
+  const subscribers = []
+  const items = [{ workspaceId: 'w1', title: '一' }]
+  const list = {
+    getSnapshot: () => ({ items: [...items] }),
+    subscribe: fn => { subscribers.push(fn); return () => { subscribers.splice(subscribers.indexOf(fn), 1) } },
+  }
+  const registered = []
+  const ctx = {
+    locale: { register: () => () => {}, bind: () => key => key },
+    workspaces: { list },
+    remote: {
+      $mount: async () => () => {},
+      taskflow: {
+        async prepare(request) {
+          prepareLog.push(request.workspaceId)
+          if (request.workspaceId === 'w1' && failFirst) {
+            failFirst = false
+            return { ok: false, error: { message: 'ledger broken' } }
+          }
+          return { ok: true, value: { ok: true, ensured: [], leadPreset: null, alreadyReady: true } }
+        },
+        async query(request) {
+          queryLog.push(request.workspaceId)
+          return { ok: true, value: { ok: true, repo: 'r', count: 0, tasks: [], workspace: { id: request.workspaceId } } }
+        },
+      },
+      session: {},
+    },
+    slots: {
+      inject(name, registerFactory) { registerFactory() },
+      register: (options, component) => { registered.push({ registered: options, component }); return () => {} },
+    },
+    effect: fn => fn(),
+    get: name => name === 'remote' ? { taskflow: ctx.remote.taskflow, session: ctx.remote.session }
+      : name === 'workspaces' ? ctx.workspaces
+      : name === 'locale' ? ctx.locale
+      : undefined,
+  }
+  client.apply(ctx)
+  await flush()
+  const board = registered.find(entry => entry.registered.name === 'main').component
+  await runtime.render(board, { t: key => key })
+  await flush()
+  await runtime.render(board, { t: key => key })
+  await flush()
+  assert.deepEqual(queryLog, ['w1'], 'a failed prepare never blocks the read-only query')
+  const text = treeText(await runtime.render(board, { t: key => key }))
+  assert.ok(text.includes('prepareUnavailable'), 'the actionable preparation hint is visible (key stubbed t)')
+  for (const notify of [...subscribers]) notify()
+  await flush()
+  assert.equal(prepareLog.filter(id => id === 'w1').length, 2, 'the failed id is retried on the next list change')
 })
