@@ -401,7 +401,7 @@ test('a failed prepare surfaces a non-blocking hint and retries on the next list
   const runtime = createReactRuntime()
   const client = loadClient(runtime.react)
   const prepareLog = [], queryLog = []
-  let failFirst = true
+  let recovered = false
   const subscribers = []
   const items = [{ workspaceId: 'w1', title: '一' }]
   const list = {
@@ -417,8 +417,7 @@ test('a failed prepare surfaces a non-blocking hint and retries on the next list
       taskflow: {
         async prepare(request) {
           prepareLog.push(request.workspaceId)
-          if (request.workspaceId === 'w1' && failFirst) {
-            failFirst = false
+          if (request.workspaceId === 'w1' && !recovered) {
             return { ok: false, error: { message: 'ledger broken' } }
           }
           return { ok: true, value: { ok: true, ensured: [], leadPreset: null, alreadyReady: true } }
@@ -452,5 +451,10 @@ test('a failed prepare surfaces a non-blocking hint and retries on the next list
   assert.ok(text.includes('prepareUnavailable'), 'the actionable preparation hint is visible (key stubbed t)')
   for (const notify of [...subscribers]) notify()
   await flush()
-  assert.equal(prepareLog.filter(id => id === 'w1').length, 2, 'the failed id is retried on the next list change')
+  assert.ok(prepareLog.filter(id => id === 'w1').length >= 2, 'the failed id is retried on the next list change')
+  // After recovery the hint no longer renders on a fresh pass.
+  recovered = true
+  for (const notify of [...subscribers]) notify()
+  await flush()
+  assert.ok(!treeText(await runtime.render(board, { t: key => key })).includes('prepareUnavailable'), 'a recovered workspace clears the hint')
 })

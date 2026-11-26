@@ -67,6 +67,8 @@ window.__ModuleLoader__.load({
       noRevisions: '此 Issue 尚无 PR 版本',
       errNoRemote: 'Host 未注册 taskflow.query Remote 服务',
       errQueryRejected: 'Taskflow 查询请求被拒绝', errQueryFailed: 'Taskflow 查询失败',
+      prepareUnavailable: '该项目的 Taskflow 主会话暂不可用，直至恢复成功；刷新或工作区变化后会自动重试',
+      errPrepareRejected: 'Taskflow 恢复请求被拒绝', errPrepareFailed: 'Taskflow 恢复失败',
       errOpenService: '宿主未提供本机打开服务', errOpenFailed: '无法打开本地产物',
       activityLabel: 'activity',
     }
@@ -118,6 +120,8 @@ window.__ModuleLoader__.load({
       noRevisions: 'This issue has no PR revision yet',
       errNoRemote: 'The Host has not registered the taskflow.query remote service',
       errQueryRejected: 'The Taskflow query request was refused', errQueryFailed: 'The Taskflow query failed',
+      prepareUnavailable: 'The Taskflow main session for this project stays unavailable until preparation succeeds; it retries on refresh or workspace changes',
+      errPrepareRejected: 'The Taskflow prepare request was refused', errPrepareFailed: 'The Taskflow prepare failed',
       errOpenService: 'The Host does not provide a local-open service', errOpenFailed: 'The local artifact could not be opened',
       activityLabel: 'activity',
     }
@@ -474,6 +478,24 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * Prepare one REGISTERED workspace id before any create/resume of its lead: restores the
+     * ledger's stored preset definitions into the Host registry. The GUARANTEE BOUNDARY is
+     * explicit: only AFTER this resolves successfully is the dynamic lead preset resolvable —
+     * while it fails or the client is disconnected there is NO guarantee and no time bound,
+     * so failures surface as a retryable hint, never as a promise of readiness.
+     */
+    async function taskflowPrepare(ctx, workspaceId, t) {
+      if (remoteReady !== null) await remoteReady
+      const remote = ctx?.get?.('remote')
+      const api = remote?.taskflow
+      if (!api || typeof api.prepare !== 'function') throw new Error(t('errNoRemote'))
+      const response = await api.prepare({ workspaceId })
+      if (!response?.ok) throw new Error(response?.error?.message ?? t('errPrepareRejected'))
+      if (!response.value?.ok) throw new Error(response.value?.error ?? t('errPrepareFailed'))
+      return response.value
+    }
+
+    /**
      * The installed Host only exposes a Remote namespace to a page after a
      * client contribution mounts it (`ctx.remote.$mount` — the step every
      * generated `<pkg>/remote` module performs for shipped packages). Static
@@ -509,6 +531,30 @@ window.__ModuleLoader__.load({
         result: {
           mode: 'strict',
           typeSymbol: 'ov-taskflow/types#TaskflowQueryResult',
+          create: () => ({ parse(value) { return value } }),
+        },
+      }, {
+        id: 'ov-taskflow#taskflow/prepare',
+        service: 'taskflow',
+        namespace: 'taskflow',
+        method: 'prepare',
+        invocation: { kind: 'direct' },
+        parameters: [{
+          name: 'request',
+          wire: 'request',
+          source: 'json',
+          codec: {
+            mode: 'strict',
+            typeSymbol: 'ov-taskflow/types#TaskflowPrepareRequest',
+            create: () => ({ parse(value) {
+              if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new TypeError('taskflow/prepare 请求必须是对象')
+              return value
+            } }),
+          },
+        }],
+        result: {
+          mode: 'strict',
+          typeSymbol: 'ov-taskflow/types#TaskflowPrepareResult',
           create: () => ({ parse(value) { return value } }),
         },
       }],
@@ -549,11 +595,29 @@ window.__ModuleLoader__.load({
       const [selectedPath, setSelectedPath] = React.useState('')
       const [diff, setDiff] = React.useState({ status: 'idle', value: null, error: null })
       const [artifactNotice, setArtifactNotice] = React.useState(null)
+      const [prepareNotice, setPrepareNotice] = React.useState(null)
 
       const tabStyle = active => ({ padding: '7px 10px', border: '1px solid var(--dsw-alias-border-l1)', borderRadius: '4px', color: 'var(--dsw-alias-label-primary)', background: active ? 'var(--dsw-alias-bg-layer-2)' : 'transparent', cursor: 'pointer' })
       const rowStyle = { display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) auto auto', gap: '12px', alignItems: 'center', width: '100%', padding: '10px 4px', border: 0, borderBottom: '1px solid var(--dsw-alias-border-l1)', color: 'var(--dsw-alias-label-primary)', background: 'transparent', textAlign: 'left', cursor: 'pointer' }
       const quiet = { color: 'var(--dsw-alias-label-secondary)', fontSize: '12px' }
       const meta = { color: 'var(--dsw-alias-label-secondary)', fontSize: '12px', whiteSpace: 'nowrap' }
+
+      // One deduplicating prepare per page lifecycle: every workspace id prepares at most once;
+      // a FAILURE drops the id so the next list change (or refresh) retries it. The set lives in
+      // this component instance, so a remount starts a fresh lifecycle.
+      const [prepareState] = React.useState({ seen: new Set() })
+      const ensurePrepared = async workspaceId => {
+        const seen = prepareState.seen
+        if (!workspaceId || seen.has(workspaceId)) return
+        seen.add(workspaceId)
+        try {
+          await taskflowPrepare(ctx, workspaceId, t)
+          setPrepareNotice(null)
+        } catch {
+          seen.delete(workspaceId)
+          setPrepareNotice(workspaceId)
+        }
+      }
 
       React.useEffect(() => {
         let live = true
@@ -568,6 +632,7 @@ window.__ModuleLoader__.load({
             const items = list.getSnapshot()?.items ?? []
             setWorkspaces(items)
             setWorkspaceId(current => items.some(item => item.workspaceId === current) ? current : (items[0]?.workspaceId ?? ''))
+            for (const item of items) void ensurePrepared(item.workspaceId)
           }
           sync()
           const dispose = list.subscribe(sync)
@@ -580,9 +645,13 @@ window.__ModuleLoader__.load({
         }
       }, [ctx])
 
+      // Refresh self-heals: prepare first (its result only gates resolvability of the lead, the
+      // query below stays read-only), then query. A failed prepare shows the hint without
+      // blocking the board.
       const refresh = async id => {
         if (!id) return
         setBoard({ status: 'loading', error: null, tasks: [] })
+        await ensurePrepared(id)
         try {
           const result = await taskflowQuery(ctx, id, {}, t)
           setBoard({ status: 'ready', error: null, tasks: result.tasks ?? [], project: result.workspace })
@@ -598,7 +667,7 @@ window.__ModuleLoader__.load({
           return () => { live = false }
         }
         setBoard({ status: 'loading', error: null, tasks: [] })
-        taskflowQuery(ctx, workspaceId, {}, t).then(result => {
+        ensurePrepared(workspaceId).then(() => taskflowQuery(ctx, workspaceId, {}, t)).then(result => {
           if (live) setBoard({ status: 'ready', error: null, tasks: result.tasks ?? [], project: result.workspace })
         }).catch(error => {
           if (live) setBoard({ status: 'error', error: String(error?.message ?? error), tasks: [] })
@@ -689,9 +758,13 @@ window.__ModuleLoader__.load({
       if (workspaceError) return h('div', { style: styles.page }, h('p', { style: styles.error }, workspaceError))
       if (!workspaces.length && board.status !== 'loading') return h('div', { style: styles.page }, h('p', { style: styles.status }, t('noWorkspaces')))
 
+      const prepareHint = prepareNotice === null ? null
+        : h('p', { style: styles.status, role: 'status' }, t('prepareUnavailable'))
+
       if (view !== 'detail') {
         return h('div', { style: styles.page },
           workspacesList,
+          prepareHint,
           h('div', { style: { display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' } },
             h('div', { role: 'tablist', style: { display: 'flex', gap: '6px' } },
               h('button', { type: 'button', role: 'tab', 'aria-selected': view === 'issues', style: tabStyle(view === 'issues'), onClick: () => setView('issues') }, t('issuesTab')),

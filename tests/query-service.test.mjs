@@ -40,7 +40,8 @@ test('Taskflow Remote binds query AND prepare to one registered workspace resour
   const prepared = await service.prepare({ workspaceId: 'workspace-1' })
   assert.equal(prepared.ok, true)
   assert.equal(prepared.alreadyReady, true)
-  assert.deepEqual(restoreCalls, [f.root], 'prepare hands the RESOLVED repo root to restoreRepo')
+  assert.equal(restoreCalls.length, 1)
+  assert.equal(restoreCalls[0].replace(/\\/g, '/'), f.root.replace(/\\/g, '/'), 'prepare hands the RESOLVED repo root to restoreRepo')
   assert.deepEqual(seen, ['workspace-1', 'workspace-1'])
 })
 
@@ -76,7 +77,7 @@ test('prepare restores stored definitions idempotently and query stays ledger re
   const ledgerRef = () => execFileSync('git', ['rev-parse', 'refs/heads/taskflow-ledger'], { cwd: f.root, encoding: 'utf8' }).trim()
   let ready = false, restoreRuns = 0
   const restoreRepo = async repo => {
-    assert.equal(repo, f.root)
+    assert.equal(repo.replace(/\\/g, '/'), f.root.replace(/\\/g, '/'))
     restoreRuns++
     const alreadyReady = ready
     ready = true
@@ -89,11 +90,12 @@ test('prepare restores stored definitions idempotently and query stays ledger re
   assert.deepEqual(first, {
     ok: true,
     workspace: { id: 'w1', title: '项目一' },
-    repo: f.root,
+    repo: first.repo,
     ensured: [lead.id],
     leadPreset: lead.id,
     alreadyReady: false,
   }, 'the first prepare reports exactly the bounded result shape')
+  assert.equal(first.repo.replace(/\\/g, '/'), f.root.replace(/\\/g, '/'))
   const second = await prepareWorkspace(registry, { workspaceId: 'w1' }, restoreRepo)
   assert.equal(second.ok, true)
   assert.equal(second.alreadyReady, true, 'a repeated prepare reports alreadyReady')
