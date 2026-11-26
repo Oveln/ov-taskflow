@@ -1,17 +1,99 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { readFileSync, writeFileSync, rmSync } from 'node:fs'
+import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { dirname, join } from 'node:path'
+import { dirname } from 'node:path'
+import { fixture } from './helpers.mjs'
+import { Taskflow } from '../lib/taskflow.js'
+import { queryWorkspace } from '../lib/query.js'
 
 const clientSource = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'client.js'), 'utf8')
+const flush = () => new Promise(resolve => setImmediate(resolve))
+
+/**
+ * Minimal React surface for rendering the REAL client components in Node:
+ * createElement builds a plain tree; useState/useEffect keep per-runtime slots
+ * so re-renders carry state like a mounted component would (effects run after
+ * each render pass, dep-aware).
+ */
+function createReactRuntime() {
+  const slots = []
+  const effects = []
+  let stateCursor = 0
+  let effectCursor = 0
+  let pending = []
+  const react = {
+    createElement: (type, props, ...children) => ({ type, props: props || {}, children: children.flat(Infinity).filter(child => child !== null && child !== undefined && child !== false && child !== '') }),
+    useState: initial => {
+      const i = stateCursor++
+      slots[i] ??= initial
+      return [slots[i], value => { slots[i] = typeof value === 'function' ? value(slots[i]) : value }]
+    },
+    useEffect: (fn, deps) => {
+      const i = effectCursor++
+      const previous = effects[i]
+      const same = previous && Array.isArray(previous.deps) && Array.isArray(deps)
+        && previous.deps.length === deps.length && deps.every((dep, j) => dep === previous.deps[j])
+      if (same) return
+      effects[i] = { deps }
+      pending.push(() => { effects[i].cleanup = fn() })
+    },
+  }
+  return {
+    react,
+    async render(component, props) {
+      stateCursor = 0
+      effectCursor = 0
+      let tree = component(props)
+      // Invoke nested function components (wrapper elements) like a renderer would.
+      const realize = node => {
+        if (Array.isArray(node)) return node.map(realize)
+        if (node && typeof node === 'object' && typeof node.type === 'function') {
+          return realize(node.type({ ...(node.props || {}) }))
+        }
+        return node
+      }
+      tree = realize(tree)
+      const queued = pending.splice(0)
+      for (const run of queued) run()
+      return tree
+    },
+  }
+}
+
+/** Collect every string reachable in a rendered tree. */
+function treeText(node) {
+  if (node === null || node === undefined || node === false || node === true) return ''
+  if (typeof node === 'string' || typeof node === 'number') return String(node)
+  if (Array.isArray(node)) return node.map(treeText).join('')
+  if (typeof node === 'object') return treeText(node.children)
+  return ''
+}
+
+/** Walk a rendered tree; visit(element) returning a value stops the search. */
+function findElement(node, visit) {
+  if (!node || typeof node !== 'object') return undefined
+  if (Array.isArray(node)) {
+    for (const child of node) {
+      const hit = findElement(child, visit)
+      if (hit !== undefined) return hit
+    }
+    return undefined
+  }
+  const hit = visit(node)
+  if (hit !== undefined) return hit
+  return findElement(node.children, visit)
+}
 
 /** Run the client factory body with a stub module table (no browser needed). */
-function loadClient() {
+function loadClient(react) {
   let registration = null
   const window = { __ModuleLoader__: { load(reg) { registration = reg } } }
-  const react = { createElement: () => { throw new Error('render not expected in contract tests') } }
-  const require = specifier => { assert.equal(specifier, 'react'); return react }
+  const require = specifier => {
+    assert.equal(specifier, 'react')
+    return react
+  }
   const run = new Function('window', 'require', clientSource)
   run(window, require)
   assert.ok(registration, 'client.js must register through window.__ModuleLoader__.load')
@@ -51,26 +133,24 @@ function assertMountableDescriptor(descriptor) {
   assert.equal(descriptor.result.create().parse({ ok: true }).ok, true, 'the result codec passes values through')
 }
 
-const flush = () => new Promise(resolve => setImmediate(resolve))
-
 test('client module declares the services the pages read and mounts the taskflow Remote namespace', async t => {
-  const client = loadClient()
-  assert.ok(client.inject.includes('remote'), 'settings pages read the remote face')
-  assert.ok(client.inject.includes('remote.session'), 'artifact links open through the Session Remote')
-  assert.ok(client.inject.includes('remote.taskflow'), 'reading remote.taskflow requires the nested declaration')
-  assert.ok(client.inject.includes('configForms') && client.inject.includes('workspaces'), 'settings forms and the project picker are declared services')
+  const runtime = createReactRuntime()
+  const client = loadClient(runtime.react)
+  for (const service of ['remote', 'remote.session', 'remote.taskflow', 'locale', 'configForms', 'workspaces']) {
+    assert.ok(client.inject.includes(service), `settings pages declare ${service}`)
+  }
   assert.ok(!client.inject.includes('fileActions'), 'fileActions only saves browser blobs; openPath never existed on it')
 
   const mounted = []
   const effects = []
-  const sections = []
-  const registered2 = []
+  const entries = []
   const ctx = {
+    locale: { register: () => () => {}, bind: () => () => '' },
     remote: { $mount: async contribution => { mounted.push(contribution); return () => {} } },
     effect: fn => { effects.push(fn); return fn },
     slots: {
-      inject(name, register) { sections.push({ name, register }) },
-      register: definition => { registered2.push(definition.id); return () => {} },
+      inject(name, register) { entries.push({ name, register }); register() },
+      register: options => { entries.push({ registered: options }); return () => {} },
     },
     get: () => undefined,
   }
@@ -79,23 +159,31 @@ test('client module declares the services the pages read and mounts the taskflow
   assert.equal(mounted.length, 1, 'apply mounts the hand-written contribution once')
   assert.equal(mounted[0].package, 'ov-taskflow')
   assert.equal(mounted[0].descriptors.length, 1)
-  const descriptor = mounted[0].descriptors[0]
-  assert.equal(descriptor.namespace, 'taskflow')
-  assert.equal(descriptor.method, 'query')
-  assert.equal(descriptor.service, 'taskflow')
-  assertMountableDescriptor(descriptor)
-  assert.equal(effects.length, 1, 'the mount disposer is registered on the plugin lifetime')
-  const registered = effects[0]()
-  assert.equal(typeof registered, 'function', 'ctx.effect receives the mount disposer')
+  assertMountableDescriptor(mounted[0].descriptors[0])
+  assert.equal(mounted[0].descriptors[0].namespace, 'taskflow')
+  assert.equal(mounted[0].descriptors[0].method, 'query')
+  assert.equal(mounted[0].descriptors[0].service, 'taskflow')
+  assert.equal(effects.length, 2, 'the mount disposer and the locale dictionaries ride the plugin lifetime')
 
-  for (const section of sections) section.register()
-  assert.deepEqual(registered2, ['taskflow-board', 'taskflow-roles'], 'both settings sections register through the slot seat')
+  const registered = entries.filter(entry => entry.registered).map(entry => entry.registered)
+  const main = registered.find(options => options.name === 'main')
+  assert.ok(main, 'the board is a MAIN panel entry, not only a settings page')
+  assert.equal(main.key, 'taskflow', 'the main panel key is the sidebar navigation id')
+  const panellist = registered.find(options => options.name === 'sidebar.panellist')
+  assert.ok(panellist, 'a sidebar.panellist row gives the main panel its navigation entry')
+  assert.equal(panellist.id, 'taskflow')
+  assert.equal(typeof panellist.label, 'function', 'the sidebar resolves the row label from registration metadata')
+  const settingsSections = registered.filter(options => options.name === 'settings.section').map(options => options.id)
+  assert.deepEqual(settingsSections, ['taskflow-roles'], 'Settings keeps the roles page; the board lives in the main panel')
+  assert.ok(registered.every(options => typeof options.label !== 'function' || options.name === 'sidebar.panellist' || options.name === 'settings.section'))
 })
 
 test('a failed remount degrades to the surviving registration instead of breaking the pages', async t => {
-  const client = loadClient()
+  const runtime = createReactRuntime()
+  const client = loadClient(runtime.react)
   const sections = []
   const rejecting = {
+    locale: { register: () => () => {}, bind: () => () => '' },
     remote: { $mount: async () => { throw new Error('typert: remote package "ov-taskflow" is already registered') } },
     effect: () => {},
     slots: { inject(name) { sections.push(name) }, register: () => {} },
@@ -103,16 +191,126 @@ test('a failed remount degrades to the surviving registration instead of breakin
   }
   client.apply(rejecting)
   await flush()
-  assert.deepEqual(sections, ['settings.section', 'settings.section'], 'slot registration survives a rejected remount')
+  assert.ok(sections.includes('main') && sections.includes('sidebar.panellist'), 'main panel and sidebar entry survive a rejected remount')
+  assert.deepEqual(sections.filter(name => name === 'settings.section'), ['settings.section'], 'only the roles page registers under settings')
 
-  const losing = loadClient()
+  const losing = loadClient(runtime.react)
   const losingSections = []
   losing.apply({
+    locale: { register: () => () => {}, bind: () => () => '' },
     remote: { $mount: async () => { throw new Error('gateway unreachable') } },
     effect: () => {},
     slots: { inject(name) { losingSections.push(name) }, register: () => {} },
     get: () => undefined,
   })
   await flush()
-  assert.deepEqual(losingSections, ['settings.section', 'settings.section'], 'an unreachable mount still leaves the pages registered')
+  assert.ok(losingSections.length >= 2, 'an unreachable mount still leaves the pages registered')
+})
+
+test('main panel renders real taskflow query data: timeline bodies are visible and locale switches respond', async t => {
+  // Real ledger through the real bounded query: one task, one published revision, one feedback event.
+  const f = fixture(t), flow = new Taskflow(f.root)
+  flow.create({ title: '面板任务', acceptance: ['可见'], ownerSessionId: 'lead-1' })
+  f.git('checkout', '-b', 'task/panel')
+  const head = f.commit('panel\n')
+  flow.publish(1, { branch: 'task/panel', base: f.base, head, reviewers: [{ id: 'a', name: '审核 A' }] })
+  flow.feedback(1, { text: '请修复边界条件', source: { sessionId: 'lead-1', messageId: 'm1' } })
+  const registry = { get: id => id === 'w1' ? { id: 'w1', path: f.root, title: '项目一' } : undefined }
+
+  const runtime = createReactRuntime()
+  const dictionaries = {}
+  const localeState = { active: 'zh' }
+  const registered = []
+  let activeDictionary = null
+  const ctx = {
+    locale: {
+      register: (ns, dicts) => { dictionaries[ns] = dicts; return () => {} },
+      bind: ns => key => {
+        const dict = dictionaries[ns]
+        if (!dict) return key
+        const pick = locale => dict[locale] || {}
+        return pick(localeState.active)[key] ?? pick('en')[key] ?? key
+      },
+      subscribe: () => () => {},
+    },
+    workspaces: { list: { getSnapshot: () => ({ items: [{ workspaceId: 'w1', title: '项目一', path: f.root }] }), subscribe: () => () => {} } },
+    remote: {
+      $mount: async () => () => {},
+      taskflow: { query: async request => ({ ok: true, value: queryWorkspace(registry, request) }) },
+      session: { openWorkspacePath: async () => ({ ok: true, value: { opened: true } }) },
+    },
+    slots: {
+      inject(name, registerFactory) { registered.push({ name, registerFactory }); registerFactory() },
+      register: (options, component) => { registered.push({ registered: options, component }); return () => {} },
+    },
+    effect: fn => fn(),
+    get: name => name === 'remote'
+      ? { taskflow: ctx.remote.taskflow, session: ctx.remote.session }
+      : name === 'workspaces' ? ctx.workspaces
+      : name === 'locale' ? ctx.locale
+      : name === 'configForms' ? undefined
+      : undefined,
+  }
+  const client = loadClient(runtime.react)
+  client.apply(ctx)
+  await flush()
+
+  // Dictionaries: zh and en registered with complete, non-trivial key sets.
+  assert.ok(dictionaries.taskflow, 'the plugin registers its taskflow locale namespace')
+  assert.ok(dictionaries.taskflow.zh && dictionaries.taskflow.en, 'both zh and en dictionaries exist')
+  const zhKeys = Object.keys(dictionaries.taskflow.zh)
+  const enKeys = Object.keys(dictionaries.taskflow.en)
+  assert.ok(zhKeys.length >= 30, 'the dictionary covers the shipped copy, not a token pair')
+  assert.deepEqual(enKeys.sort(), zhKeys.sort(), 'en covers exactly the zh keys')
+  for (const key of zhKeys) {
+    assert.equal(typeof dictionaries.taskflow.zh[key], 'string')
+    assert.equal(dictionaries.taskflow.en[key].length > 0, true, `en entry for ${key} is nonempty`)
+  }
+
+  const main = registered.filter(entry => entry.registered).find(entry => entry.registered.name === 'main')
+  const board = main.component
+  const locale = { t: key => { const dict = dictionaries.taskflow; return dict[localeState.active]?.[key] ?? dict.en[key] ?? key } }
+
+  let tree = await runtime.render(board, { ...locale })
+  await flush()
+  tree = await runtime.render(board, { ...locale })
+  await flush()
+  tree = await runtime.render(board, { ...locale })
+  const text = treeText(tree)
+  assert.ok(text.includes('面板任务'), 'the board renders the REAL task list title from the bounded query')
+  assert.ok(text.includes('刷新'), 'zh labels come from the bound dictionary')
+  assert.ok(text.includes('项目一'), 'the workspace picker lists the registered workspace')
+
+  // Open the task detail, then the 活动 (timeline) tab: the feedback BODY must be visible.
+  const row = findElement(tree, node => node.type === 'button' && treeText(node.children).includes('面板任务') ? node : undefined)
+  assert.ok(row, 'the task renders as a clickable row')
+  row.props.onClick()
+  await flush()
+  tree = await runtime.render(board, { ...locale })
+  await flush()
+  tree = await runtime.render(board, { ...locale })
+  assert.ok(treeText(tree).includes('面板任务'), 'the detail view opened for the task')
+  const timelineTab = findElement(tree, node => node.type === 'button' && treeText(node.children) === '活动' ? node : undefined)
+  assert.ok(timelineTab, 'the 活动 tab is present in the detail header')
+  timelineTab.props.onClick()
+  tree = await runtime.render(board, { ...locale })
+  const timelineText = treeText(tree)
+  assert.ok(timelineText.includes('请修复边界条件'), 'the timeline renders the feedback BODY from the ledger (event.body), not an unmapped field')
+  assert.ok(timelineText.includes('feedback'), 'the timeline shows the event kind')
+
+  // Switch the active locale and re-render: labels follow without any remount.
+  localeState.active = 'en'
+  tree = await runtime.render(board, { ...locale })
+  let enText = treeText(tree)
+  assert.ok(enText.includes('Back to list') && enText.includes('Activity'), 'en labels replace zh after the switch (detail view)')
+  assert.equal(enText.includes('返回列表') || enText.includes('活动'), false, 'no zh label remains after the switch')
+  assert.ok(enText.includes('面板任务'), 'ledger data (task titles) is content, not chrome, and stays')
+  // Back to the list view: every chrome label renders in the active locale.
+  const back = findElement(tree, node => node.type === 'button' && treeText(node.children) === 'Back to list' ? node : undefined)
+  assert.ok(back, 'the back button carries the active-locale label')
+  back.props.onClick()
+  tree = await runtime.render(board, { ...locale })
+  enText = treeText(tree)
+  assert.ok(enText.includes('Refresh') && enText.includes('Issues'), 'the list view renders fully in the switched locale')
+  assert.equal(enText.includes('刷新'), false, 'no zh label remains on the switched list view')
 })
