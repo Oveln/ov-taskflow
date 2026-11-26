@@ -400,8 +400,11 @@ test('client prepares initial and newly observed workspace ids, and query waits 
 test('a failed prepare surfaces a non-blocking hint and retries on the next list change', async t => {
   const runtime = createReactRuntime()
   const client = loadClient(runtime.react)
-  const prepareLog = [], queryLog = []
+  const prepareLog = [], queryLog = [], orderLog = []
   let recovered = false
+  let gateEnabled = false
+  const gateWaiters = []
+  const openGate = () => { gateEnabled = false; for (const release of gateWaiters.splice(0)) release() }
   const subscribers = []
   const items = [{ workspaceId: 'w1', title: '一' }]
   const list = {
@@ -417,13 +420,16 @@ test('a failed prepare surfaces a non-blocking hint and retries on the next list
       taskflow: {
         async prepare(request) {
           prepareLog.push(request.workspaceId)
+          orderLog.push('prepare:' + request.workspaceId)
           if (request.workspaceId === 'w1' && !recovered) {
             return { ok: false, error: { message: 'ledger broken' } }
           }
+          if (gateEnabled) await new Promise(resolve => gateWaiters.push(resolve))
           return { ok: true, value: { ok: true, ensured: [], leadPreset: null, alreadyReady: true } }
         },
         async query(request) {
           queryLog.push(request.workspaceId)
+          orderLog.push('query:' + request.workspaceId)
           return { ok: true, value: { ok: true, repo: 'r', count: 0, tasks: [], workspace: { id: request.workspaceId } } }
         },
       },
@@ -457,4 +463,26 @@ test('a failed prepare surfaces a non-blocking hint and retries on the next list
   for (const notify of [...subscribers]) notify()
   await flush()
   assert.ok(!treeText(await runtime.render(board, { t: key => key })).includes('prepareUnavailable'), 'a recovered workspace clears the hint')
+
+  // Finding 2: the REFRESH path — prepare must precede query, a failed prepare retries on the
+  // next refresh, and no query runs until prepare settles.
+  const listView = await runtime.render(board, { t: key => key })
+  const refreshButton = findElement(listView, node => node.type === 'button' && treeText(node.children) === 'refresh' ? node : undefined)
+  assert.ok(refreshButton, 'the board exposes a refresh control')
+  recovered = false
+  orderLog.length = 0
+  refreshButton.props.onClick()
+  await flush()
+  assert.deepEqual(orderLog, ['prepare:w1', 'query:w1'], 'refresh prepares first; the failed prepare still never blocks the read-only query')
+  assert.ok(prepareLog.filter(id => id === 'w1').length >= 3, 'a failed prepare is retried by the next refresh')
+
+  recovered = true
+  gateEnabled = true
+  orderLog.length = 0
+  refreshButton.props.onClick()
+  await flush()
+  assert.deepEqual(orderLog, ['prepare:w1'], 'no query runs until the settled prepare resolves')
+  openGate()
+  await flush()
+  assert.deepEqual(orderLog, ['prepare:w1', 'query:w1'], 'the query follows the settled prepare on refresh')
 })

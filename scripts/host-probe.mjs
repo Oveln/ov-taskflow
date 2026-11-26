@@ -235,6 +235,25 @@ check('late.query.readonly', lateQuery1?.ok === true && lateQuery1.leadPreset ==
   && lateQuery2?.ok === true && attachRegistry.size === 0 && attachLedgerHead() === ledgerBefore,
   'query must not resolve or mutate (registry=' + attachRegistry.size + ', refMoved=' + (attachLedgerHead() !== ledgerBefore) + ')')
 
+// ②b partial failure (spec §4.1): a second stored definition whose registration fails must
+// still carry the already-succeeded lead id on the ok:false result — real per-definition settle.
+const attachImpl = buildPresetDefinition({ kind: 'implement', thresholdRatio: 0.8 })
+new Taskflow(attachFixture.root).definePreset(attachImpl)
+const realAttachRegister = attachServices.agentPresets.register
+let failImplRegister = true
+attachServices.agentPresets.register = async d => {
+  if (failImplRegister && d.id === attachImpl.id) throw new Error('register exploded for ' + d.id)
+  return realAttachRegister(d)
+}
+const ledgerDuring = attachLedgerHead()
+const partial = await lateTaskflow.prepare({ workspaceId: lateWorkspace.id })
+check('late.prepare.partial.failure', partial?.ok === false
+  && /register exploded/.test(String(partial.error))
+  && Array.isArray(partial.ensured) && partial.ensured.includes(attachLead.id) && !partial.ensured.includes(attachImpl.id)
+  && attachRegistry.has(attachLead.id) && attachLedgerHead() === ledgerDuring,
+  'partial=' + JSON.stringify(partial).slice(0, 240))
+failImplRegister = false
+
 // ③ prepare restores the persisted definitions
 const latePrepared = await lateTaskflow.prepare({ workspaceId: lateWorkspace.id })
 check('late.prepare.ok', latePrepared?.ok === true && latePrepared.alreadyReady === false

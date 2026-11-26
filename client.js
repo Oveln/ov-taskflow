@@ -606,9 +606,11 @@ window.__ModuleLoader__.load({
       // a FAILURE drops the id so the next list change (or refresh) retries it. The set lives in
       // this component instance, so a remount starts a fresh lifecycle.
       const [prepareState] = React.useState({ seen: new Set() })
-      const ensurePrepared = async workspaceId => {
+      // force=true (refresh) skips the lifecycle dedupe: refresh is the explicit self-heal path,
+      // so it ALWAYS prepares before querying and retries a previously failed id.
+      const ensurePrepared = async (workspaceId, { force = false } = {}) => {
         const seen = prepareState.seen
-        if (!workspaceId || seen.has(workspaceId)) return
+        if (!workspaceId || (!force && seen.has(workspaceId))) return
         seen.add(workspaceId)
         try {
           await taskflowPrepare(ctx, workspaceId, t)
@@ -651,7 +653,7 @@ window.__ModuleLoader__.load({
       const refresh = async id => {
         if (!id) return
         setBoard({ status: 'loading', error: null, tasks: [] })
-        await ensurePrepared(id)
+        await ensurePrepared(id, { force: true })
         try {
           const result = await taskflowQuery(ctx, id, {}, t)
           setBoard({ status: 'ready', error: null, tasks: result.tasks ?? [], project: result.workspace })

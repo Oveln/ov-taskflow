@@ -112,3 +112,29 @@ test('prepare restores stored definitions idempotently and query stays ledger re
   assert.equal(prepared.ok, true)
   assert.equal(ledgerRef(), refBefore, 'query and prepare must leave the ledger ref unchanged')
 })
+
+test('a partial restore failure reports ok:false with the succeeded ensured and writes nothing', async t => {
+  const f = fixture(t)
+  const lead = buildPresetDefinition({ kind: 'lead', thresholdRatio: 0.6 })
+  const implement = buildPresetDefinition({ kind: 'implement', thresholdRatio: 0.8 })
+  const flow = new Taskflow(f.root)
+  flow.definePreset(lead)
+  flow.definePreset(implement)
+  const ledgerRef = () => execFileSync('git', ['rev-parse', 'refs/heads/taskflow-ledger'], { cwd: f.root, encoding: 'utf8' }).trim()
+  const refBefore = ledgerRef()
+  const registry = { get: id => id === 'w1' ? { id, title: '项目一', path: f.root } : undefined }
+  // The REAL restoreRepo contract under a half-failing registry: the lead definition registered
+  // (ensured), the implement definition's registration failed (non-Duplicate). prepareWorkspace
+  // must carry the partial ensured through the FAILURE result (spec §4.1) without writing.
+  const restoreRepo = async repo => ({
+    ensured: [lead.id],
+    leadPreset: lead.id,
+    alreadyReady: false,
+    error: new Error('注册 agent preset 失败：' + implement.id),
+  })
+  const result = await prepareWorkspace(registry, { workspaceId: 'w1' }, restoreRepo)
+  assert.equal(result.ok, false, 'a failed registration must fail the prepare')
+  assert.match(String(result.error), new RegExp(implement.id), 'the error names the failed definition')
+  assert.deepEqual(result.ensured, [lead.id], 'the already-succeeded id is carried on the failure result')
+  assert.equal(ledgerRef(), refBefore, 'a failed prepare must not write the ledger')
+})
