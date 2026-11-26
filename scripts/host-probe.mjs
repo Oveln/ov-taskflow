@@ -14,6 +14,8 @@
  *   - F3: unlisted actions are rejected before any side effect
  *   - F5: readDocument hits restore lead authority; persisted presets are restored at apply time
  *     from the public sessionQuery.listSessions corpus — before any create/resume, no cold Agent
+ *   - F5 late attach: a REAL WorkspaceRegistry workspace joins AFTER apply; only
+ *     remote.taskflow.prepare restores it, query stays side-effect free, unknown ids are rejected
  *   - R12: REAL installed Inbox producer (transpiled from the ASAR source) creates persisted
  *     agent/inbox/spliced events; relay deliveries verify (including accepted-not-consumed),
  *     injected user-source markers do not
@@ -148,31 +150,113 @@ await applying
 check('f5.barrier.restored.at.apply', registry.has(seededLead.id), 'apply must await the bootstrap restore before returning')
 console.log('PROBE_STAGE f5:barrier-done')
 
-// F5 first attach: an EMPTY corpus but the workspace registry carries the repo — the ledger's
-// stored definitions must still be restored by apply alone (no cold Agent, no prior tool call).
+// F5 LATE ATTACH (T8): the workspace joins AFTER apply through the REAL installed
+// WorkspaceRegistry.create (real cordis Context, in-memory domain tables — no user storage).
+// The old f5.first.attach checks are REPLACED: their registry listed the project before apply,
+// which cannot prove a late attach. Only remote.taskflow.prepare may restore a workspace that
+// registered late; query must stay side-effect free until then.
+console.log('PROBE_STAGE f5:late-attach-start')
+const { WorkspaceRegistry } = await import('@deepseek-ai/dsh-workspace')
+const { Service } = await import('@deepseek-ai/cordis')
+const attachFixture = fixture({ after() {} })
+const attachLead = buildPresetDefinition({ kind: 'lead', thresholdRatio: 0.7 })
+new Taskflow(attachFixture.root).definePreset(attachLead)
+const attachLedgerHead = () => attachFixture.git('rev-parse', 'refs/heads/taskflow-ledger')
+// In-memory workspace domain: real registry code, no real user storage.
+let domainState = { initialized: false, workspaceIds: [], archivedSessionIds: [], pinnedSessionIds: [] }
+const domainRows = new Map()
+const memoryDomain = { async open() { return {
+  async close() {},
+  table() { return {
+    get size() { return domainRows.size },
+    get: id => domainRows.get(id),
+    put: async (id, record) => { domainRows.set(id, record) },
+    delete: async id => { domainRows.delete(id) },
+    update: async (id, apply) => { domainRows.set(id, apply(domainRows.get(id))) },
+    entries: () => [...domainRows.entries()],
+  } },
+  global: { get: () => domainState, set: async next => { domainState = next } },
+} } }
+const registryEffects = []
+const workspaceRegistryCtx = {
+  storageDomain: memoryDomain,
+  sessionPersistence: { async list() { return [] } },
+  get() { return undefined },
+  effect(fn) { registryEffects.push(fn); return fn },
+  reflect: { provide() {} },
+  logger: { info() {}, warn() {}, error() {} },
+}
+const workspaceRegistry = new WorkspaceRegistry(workspaceRegistryCtx)
+await workspaceRegistry[Service.init]()
+check('late.registry.empty.before.apply', workspaceRegistry.list().length === 0, 'the memory domain starts empty')
+
 const attachRegistry = new Map()
 const attachTools = new Map()
-await roles.apply({
-  get: key => key === 'tools' ? { register(d) { attachTools.set(d.name, d); return () => {} } }
-    : key === 'workspaceRegistry' ? { list: () => [{ path: f.root, title: 'Attach project' }] }
-    : key === 'sessionQuery' ? { listSessions: async () => [] }
-    : key === 'agentPresets' ? {
-      presetForSession: () => undefined,
-      async register(d) { if (attachRegistry.has(d.id)) throw new Error(`Duplicate agent preset: ${d.id}`); attachRegistry.set(d.id, d); return () => {} },
-      async readDocument(id) { if (!attachRegistry.has(id)) throw new Error('preset not found'); return attachRegistry.get(id) },
-    }
-    : key === 'subagents' ? services.subagents
-    : key === 'llm' ? services.llm
-    : key === 'commands' ? { register() { return () => {} } }
-    : undefined,
-  reflect: { provide() {} },
+const attachServices = {}
+const attachCtx = {
+  get: key => attachServices[key],
+  reflect: { provide(name, service) { attachServices[name] = service } },
   effect: fn => fn(),
   on: () => () => {},
   logger: { info() {}, error(...args) { results['attach.logger.error'] = args.join(' ').slice(0, 300) } },
-}, config)
-check('f5.first.attach.restored', attachRegistry.has(seededLead.id), 'a workspace only the registry lists must restore at apply')
-check('f5.first.attach.tools', ['subagent_design', 'subagent_implement', 'subagent_review_a', 'subagent_review_b', 'taskflow'].every(n => attachTools.has(n)))
-console.log('PROBE_STAGE f5:attach-done')
+}
+attachServices.tools = { register(d) { attachTools.set(d.name, d); return () => {} } }
+attachServices.workspaceRegistry = workspaceRegistry
+attachServices.sessionQuery = { listSessions: async () => [] }
+attachServices.agentPresets = {
+  presetForSession: session => session?.preset,
+  async register(d) { if (attachRegistry.has(d.id)) throw new Error('Duplicate agent preset: ' + d.id); attachRegistry.set(d.id, d); return () => {} },
+  async readDocument(id) { if (!attachRegistry.has(id)) throw new Error('agent preset not found'); return attachRegistry.get(id) },
+}
+attachServices.subagents = services.subagents
+attachServices.llm = services.llm
+attachServices.workingDirectory = { async ensure() { return attachFixture.root } }
+await roles.apply(attachCtx, config)
+check('late.apply.restored.nothing', attachRegistry.size === 0, 'an empty corpus and empty registry must restore nothing at apply')
+
+const lateWorkspace = await workspaceRegistry.create(attachFixture.root, 'Late attach')
+check('late.registry.has.workspace', workspaceRegistry.get(lateWorkspace.id)?.path !== undefined, 'the real registry registered the late workspace')
+const lateTaskflow = attachServices.taskflow
+check('late.remote.registered', typeof lateTaskflow?.query === 'function' && typeof lateTaskflow?.prepare === 'function', 'apply registered both remote methods')
+const remotePrepare = (await import('@deepseek-ai/dsh-typert-protocol')).remoteMethods(lateTaskflow).find(method => method.method === 'prepare')
+check('remote.prepare.marker', remotePrepare?.invocation?.kind === 'direct'
+  && remotePrepare?.resources?.workspace?.({ workspaceId: 'late-ws' }) === 'late-ws')
+
+// ① before any prepare the dynamic lead does NOT resolve
+let resolveBefore = false
+try { await attachServices.agentPresets.readDocument(attachLead.id); resolveBefore = true } catch { /* not found */ }
+check('late.resolve.before.prepare.notfound', !resolveBefore && !attachRegistry.has(attachLead.id), 'the dynamic lead must be unresolvable before prepare')
+
+// ② read-only query twice: leadPreset is reported but NOTHING resolves and the ledger ref never moves
+const ledgerBefore = attachLedgerHead()
+const lateQuery1 = lateTaskflow.query({ workspaceId: lateWorkspace.id })
+const lateQuery2 = lateTaskflow.query({ workspaceId: lateWorkspace.id })
+check('late.query.readonly', lateQuery1?.ok === true && lateQuery1.leadPreset === attachLead.id
+  && lateQuery2?.ok === true && attachRegistry.size === 0 && attachLedgerHead() === ledgerBefore,
+  'query must not resolve or mutate (registry=' + attachRegistry.size + ', refMoved=' + (attachLedgerHead() !== ledgerBefore) + ')')
+
+// ③ prepare restores the persisted definitions
+const latePrepared = await lateTaskflow.prepare({ workspaceId: lateWorkspace.id })
+check('late.prepare.ok', latePrepared?.ok === true && latePrepared.alreadyReady === false
+  && Array.isArray(latePrepared.ensured) && latePrepared.ensured.includes(attachLead.id)
+  && latePrepared.leadPreset === attachLead.id && latePrepared.workspace?.id === lateWorkspace.id,
+  'prepare=' + JSON.stringify(latePrepared).slice(0, 200))
+
+// ④ after prepare the lead resolves, is trusted, and can create
+check('late.prepare.resolved', attachRegistry.has(attachLead.id), 'the persisted lead definition registered into the Host registry')
+const lateLeadAgent = { id: 'late-lead', session: { id: 'late-lead', preset: attachLead.id } }
+const lateCreate = await attachTools.get('taskflow').execute({ action: 'create', input: JSON.stringify({ title: 'late lead owns' }) }, { agent: lateLeadAgent, signal })
+check('late.lead.trusted.create', JSON.parse(lateCreate.data).ownerSessionId === 'late-lead', 'create=' + String(lateCreate.detail).slice(0, 120))
+const latePreparedAgain = await lateTaskflow.prepare({ workspaceId: lateWorkspace.id })
+check('late.prepare.idempotent', latePreparedAgain?.ok === true && latePreparedAgain.alreadyReady === true, 'a repeated prepare reports alreadyReady')
+check('late.tools.registered', ['subagent_design', 'subagent_implement', 'subagent_review_a', 'subagent_review_b', 'taskflow'].every(n => attachTools.has(n)))
+
+// ⑤ an unregistered id is rejected; the no-filesystem proof for this boundary lives in
+// tests/query-service.test.mjs (the unit stub throws if the path is touched).
+const lateRejected = await lateTaskflow.prepare({ workspaceId: 'unregistered-id' })
+check('late.prepare.rejects.unknown', lateRejected?.ok === false, 'rejected=' + JSON.stringify(lateRejected).slice(0, 160))
+console.log('PROBE_STAGE f5:late-attach-done')
+
 console.log('PROBE_STAGE apply:done')
 check('subagent.end.wired', typeof lifecycle.handlers['subagent/end'] === 'function')
 check('tools.registered', ['subagent_design', 'subagent_implement', 'subagent_review_a', 'subagent_review_b', 'taskflow'].every(n => toolsDefs.has(n)))
