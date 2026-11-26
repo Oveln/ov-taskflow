@@ -189,5 +189,4 @@ taskflow doctor
 
 - `references/roles.md` — 各角色职责、派单模板、缓存共享策略
 - `references/ledger.md` — ledger 格式、状态机细节、恢复规则
-- `references/backends.md` — local / github / forgejo 差异
 - `references/failures.md` — 失败模式与处理

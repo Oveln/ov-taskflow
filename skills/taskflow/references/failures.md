@@ -13,7 +13,6 @@
 | ledger CAS 连续失败 5 次 | 停止，报用户——正常单写者场景不该发生，出现即说明有第二个写者 |
 | worktree 报分支已被检出 | 先 `worktree remove` 旧目录或换路径，绝不 `--force` |
 | 基础仓工作区被改动 | 立即停止。基础仓只允许 fetch / worktree 增删 / merge |
-| 远端 API 非 2xx | 重试一次；仍失败则 `blocked`，附状态码 |
 | 审核线与实施者互相矛盾 | 协调者以代码事实裁决；裁不了则 `blocked` |
 | 设计轮次超上限（默认 3） | `blocked`，把设计文档和用户历次意见交给用户 |
 | 修复轮次超上限（默认 3） | `blocked`，把全部 findings 和 diff 交给用户 |
