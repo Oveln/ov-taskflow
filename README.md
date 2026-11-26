@@ -70,15 +70,9 @@ taskflow task add --title "登录重试"
 
 ## 后端
 
-`taskflow init --backend local|github|forgejo`
+当前版本只支持本地 `local` 后端：`taskflow init --backend local`（传其它 backend 值会被拒绝）。没有远端 CI 集成——必需检查（`requiredChecks`）由 `check` 命令/工具在**固定提交上真实执行**，退出码由执行器产生；审核全部通过且必需检查全部真实通过后任务才进入 `ready`（待合入）。
 
-| 后端 | 状态 | CI |
-|---|---|---|
-| `local` | 完整可用 | 无（测试属于项目自身责任） |
-| `forgejo` | 未实现 | 读远端 pipeline |
-| `github` | 未实现 | 读远端 checks |
-
-`local` 模式下 `review` 直接转 `ready`，没有 `ci` 阶段。
+详细使用说明见 [docs/usage.md](docs/usage.md)。
 
 ## 目录
 
@@ -89,7 +83,8 @@ ov-taskflow/
   lib/config.js                     # 角色模型 Config schema（四个 .volatile() 字段）
   lib/roles.js                      # Host 半边：注册四个 subagent_* 工具
   client.js                         # Client 半边：Settings → Taskflow 角色 页面
-  scripts/taskflow.mjs              # 状态机 + ledger + 后端
+  scripts/taskflow.mjs              # 本地 CLI：init / task / publish / feedback / review / finding / check / query / diff / pause / resume / journal / doctor
+  tests/                             # 单元测试与端到端交付测试（node --test）
   skills/taskflow/
     SKILL.md                        # 流程手册
     references/
@@ -105,9 +100,18 @@ ov-taskflow/
 - `node`（跑 `taskflow.mjs`）
 - `git` 2.31+
 
+## 验证状态（诚实声明）
+
+- **程序测试**：`node --test`（单元测试 + `tests/e2e.test.mjs` 端到端本地交付套件），全部通过。E2E 使用一次性临时 Git 仓库与受控假子会话后端。
+- **已安装 Host 契约探针**：`scripts/host-probe.mjs` 在 Electron-as-Node 下运行，输出 `HOST-PROBE ALL OK`——这只是契约证据。
+- **模型驱动的真实执行**：本分支未验证。
+- **浏览器 / GUI 验证**：本分支未执行。
+
+不要把契约探针或程序测试当成真实模型会话或 GUI 行为的验证。
+
 ## 已知限制
 
-- `forgejo` / `github` 后端的 `verify` 和 `merge` 未实现，调用返回退出码 1
+- 只支持 `local` 后端；CLI 的 `task set` / `claim` / `merge` / `verify` 被有意拒绝（退出码 1）——状态由业务事实推导，合并需要主 Session 里可核实的用户授权
 - 协调者的模型不能在 preset 里钉死，建 session 时选
 - worktree 之间不共享构建缓存，协调者需在派发时把策略写进任务书
 - 角色模型只暴露 provider / model / reasoningEffort 三项，`maxTokens` 与 compact 阈值仍要改 YAML
