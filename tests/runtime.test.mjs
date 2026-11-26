@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { writeFileSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
-import { fixture } from './helpers.mjs'
+import { fixture, loadPreviousModules } from './helpers.mjs'
 import { Taskflow } from '../lib/taskflow.js'
 let runtimeModule, Runtime, normalizeSettings, resolveRoleSettings, buildPresetDefinition, roleKind, presetSnapshotId, queryList, queryTask, queryDiff, parseQueryCommand, activationResult
 try {
@@ -790,3 +790,167 @@ test('N2: the command grammar restores pathless revision file lists alongside ve
   assert.match(file.patch, /n2 file/)
 })
 // -- round 1 end --
+
+// ---- recovery task 2: two-pass feedback delivery (N4) ----
+
+// The exact previous version whose REAL runtime must produce the legacy ledger state.
+const LEGACY_SHA = 'b38128623bc913f91c00553997564ccdc3363730'
+
+/**
+ * Build the legacy state by RUNNING the real b381286 runtime (never by hand-writing operations):
+ * A is saved before the implement binding (no operation); the binding is started (op0 accepted);
+ * optionally repair-9 is left uncertain by a real failed continuation; then B is delivered with a
+ * lost receipt (fb-1-2 uncertain, operation-backed).
+ */
+async function legacyState(t, options = {}) {
+  const prev = await loadPreviousModules(t, LEGACY_SHA)
+  const OldRuntime = prev.runtime.TaskflowRuntime
+  const OldTaskflow = prev.taskflow.Taskflow
+  const f = fixture(t)
+  const flow = new OldTaskflow(f.root)
+  flow.create({ title: '旧账本', ownerSessionId: 'lead-1' })
+  const backend = fakeBackend()
+  const oldRuntime = new OldRuntime({ subagents: backend, settings: () => settings })
+  const parent = { id: 'lead-1', session: { id: 'lead-1' } }
+  const early = await oldRuntime.deliverFeedback(parent, { repo: f.root, taskId: 1, text: 'LEGACY A', source: { sessionId: 'lead-1', messageId: 'm-A' } })
+  assert.equal(early.delivered, false, 'A is saved before the implement binding (no operation)')
+  await oldRuntime.dispatch({ repo: f.root, taskId: 1, role: 'implement', operationId: 'op0', prompt: '实现', cwd: f.root }, parent, new AbortController().signal)
+  if (options.repairBlocker) {
+    backend.sendMessage = async () => { throw new Error('receipt lost') }
+    await assert.rejects(oldRuntime.dispatch({ repo: f.root, taskId: 1, role: 'implement', operationId: 'repair-9', prompt: '修复其它', cwd: f.root }, parent, new AbortController().signal), /receipt lost/, 'a real failed continuation leaves repair-9 uncertain')
+  }
+  backend.sendMessage = async () => { throw new Error('receipt lost') }
+  const legacyGuard = options.repairBlocker
+    ? await assert.rejects(oldRuntime.deliverFeedback(parent, { repo: f.root, taskId: 1, text: 'LEGACY B', source: { sessionId: 'lead-1', messageId: 'm-B' } }), /未确认|receipt lost/, 'B lands in the ledger; its dispatch is refused')
+    : await assert.rejects(oldRuntime.deliverFeedback(parent, { repo: f.root, taskId: 1, text: 'LEGACY B', source: { sessionId: 'lead-1', messageId: 'm-B' } }), /receipt lost/, 'B lands in the ledger; its send receipt is lost')
+  void legacyGuard
+  const legacy = new OldTaskflow(f.root).get(1)
+  assert.equal(legacy.timeline.filter(e => e.kind === 'feedback').length, 2, 'both feedback events are persisted verbatim by the old runtime')
+  if (options.repairBlocker) {
+    assert.equal(legacy.operations['repair-9']?.state, 'uncertain', 'the old runtime really produced the repair-9 uncertain intent')
+    assert.equal(legacy.operations['fb-1-2'], undefined, 'B stays unsent with no operation')
+  } else {
+    assert.equal(legacy.operations['fb-1-2']?.state, 'uncertain', 'the old runtime really produced the fb-1-2 uncertain intent')
+    assert.equal(legacy.operations['fb-1-1'], undefined, 'A stayed unsent with no operation')
+  }
+  return { f, backend, parent, oldRuntime }
+}
+
+test('feedback upgrade reconciles existing uncertain operation before unsent backlog', async t => {
+  const { f, backend, parent } = await legacyState(t)
+  const historyCalls = []
+  const runtime = new Runtime({
+    subagents: backend, settings: () => settings,
+    readChildHistory: async (childId, { marker: opMarker }) => { historyCalls.push(opMarker); return [{ type: 'agent/inbox/spliced', seq: 1, messageId: 'inbox-1', text: `{"content":"${opMarker}"}` }] },
+  })
+  backend.sendMessage = async (p, childId, content) => { backend.calls.push({ type: 'send', childId, content }); return 'message-3' }
+  const result = await runtime.deliverFeedback(parent, { repo: f.root, taskId: 1, text: 'LEGACY B', source: { sessionId: 'lead-1', messageId: 'm-B' } })
+  assert.equal(result.delivered, true)
+  assert.equal(result.reconciled, true, 'B is reconciled by its splice evidence, never resent')
+  assert.equal(result.duplicate, false)
+  assert.equal(result.operationId, 'fb-1-2')
+  assert.equal(result.feedbackVersion, 2)
+  assert.equal(historyCalls.length, 1, 'history is consulted once, for the operation-backed B only')
+  const sends = backend.calls.filter(c => c.type === 'send')
+  assert.equal(sends.length, 1, 'only the unsent backlog item A is dispatched, exactly once')
+  const sendText = JSON.stringify(sends[0].content)
+  assert.ok(sendText.includes('LEGACY A') && sendText.includes('m-A'), 'A goes out with its own frozen body and source')
+  const task = new Taskflow(f.root).get(1)
+  assert.equal(task.operations['fb-1-1'].state, 'accepted')
+  assert.ok(task.operations['fb-1-1'].prompt.includes('LEGACY A') && task.operations['fb-1-1'].prompt.includes('m-A'), 'A\'s stored operation carries its own body/source')
+  assert.equal(task.operations['fb-1-2'].state, 'accepted')
+  assert.equal(task.timeline.filter(e => e.kind === 'feedback').length, 2, 'no feedback event is lost or duplicated')
+  assert.equal(result.backlog.length, 2)
+  assert.equal(result.omittedCount, 0)
+  assert.deepEqual(result.backlog, [
+    { feedbackVersion: 2, operationId: 'fb-1-2', state: 'reconciled' },
+    { feedbackVersion: 1, operationId: 'fb-1-1', state: 'sent' },
+  ])
+})
+
+test('feedback upgrade stops before unsent backlog when evidence is missing', async t => {
+  const { f, backend, parent } = await legacyState(t)
+  const historyCalls = []
+  const runtime = new Runtime({
+    subagents: backend, settings: () => settings,
+    readChildHistory: async (childId, { marker: opMarker }) => { historyCalls.push(opMarker); return [] },
+  })
+  backend.sendMessage = async (p, childId, content) => { backend.calls.push({ type: 'send', childId, content }); return 'must-not-send' }
+  await assert.rejects(runtime.deliverFeedback(parent, { repo: f.root, taskId: 1, text: 'LEGACY B', source: { sessionId: 'lead-1', messageId: 'm-B' } }), error => {
+    const message = String(error.message)
+    return /未确认|uncertain/.test(message) && message.includes('fb-1-2')
+  }, 'the stop names the blocked operationId')
+  assert.equal(historyCalls.length, 1, 'only the operation-backed intent is evidence-checked')
+  assert.equal(backend.calls.filter(c => c.type === 'send').length, 0, 'the unsent backlog is never dispatched past an unresolved intent')
+  const task = new Taskflow(f.root).get(1)
+  assert.equal(task.operations['fb-1-2'].state, 'uncertain', 'B stays exactly as the old runtime left it')
+  assert.equal(task.operations['fb-1-1'], undefined, 'A gains no operation')
+  assert.equal(task.timeline.filter(e => e.kind === 'feedback').length, 2, 'no feedback event is dropped')
+})
+
+test('feedback retry reconciles earlier intent and preserves source result', async t => {
+  const { f, backend, parent, oldRuntime } = await legacyState(t)
+  // C: one more unsent feedback event, saved by the REAL old runtime (its dispatch was refused).
+  await assert.rejects(oldRuntime.deliverFeedback(parent, { repo: f.root, taskId: 1, text: 'LEGACY C', source: { sessionId: 'lead-1', messageId: 'm-C' } }), /未确认|receipt lost/, 'C lands in the ledger even though the old runtime cannot dispatch it')
+  const runtime = new Runtime({
+    subagents: backend, settings: () => settings,
+    readChildHistory: async (childId, { marker: opMarker }) => [{ type: 'agent/inbox/spliced', seq: 2, messageId: 'inbox-2', text: `{"content":"${opMarker}"}` }],
+  })
+  backend.sendMessage = async (p, childId, content) => { backend.calls.push({ type: 'send', childId, content }); return 'message-4' }
+  const result = await runtime.deliverFeedback(parent, { repo: f.root, taskId: 1, text: 'LEGACY A', source: { sessionId: 'lead-1', messageId: 'm-A' } })
+  assert.equal(result.delivered, true)
+  assert.equal(result.operationId, 'fb-1-1', 'the top-level result stays bound to A, the source of this call')
+  assert.equal(result.duplicate, false)
+  assert.equal(result.reconciled, false)
+  assert.equal(result.feedbackVersion, 1)
+  const sends = backend.calls.filter(c => c.type === 'send')
+  assert.equal(sends.length, 2, 'A and C are sent; B is reconciled without a send')
+  assert.ok(JSON.stringify(sends[0].content).includes('LEGACY A'), 'ledger order: A first in the second pass')
+  assert.ok(JSON.stringify(sends[1].content).includes('LEGACY C'), 'C follows in ledger order')
+  assert.deepEqual(result.backlog, [
+    { feedbackVersion: 2, operationId: 'fb-1-2', state: 'reconciled' },
+    { feedbackVersion: 1, operationId: 'fb-1-1', state: 'sent' },
+    { feedbackVersion: 3, operationId: 'fb-1-3', state: 'sent' },
+  ])
+  const task = new Taskflow(f.root).get(1)
+  assert.equal(task.operations['fb-1-3'].state, 'accepted')
+})
+
+test('feedback backlog reports unrelated uncertain operation id', async t => {
+  const { f, backend, parent } = await legacyState(t, { repairBlocker: true })
+  const runtime = new Runtime({
+    subagents: backend, settings: () => settings,
+    readChildHistory: async () => [{ type: 'agent/inbox/spliced', seq: 3, messageId: 'inbox-3', text: 'evidence' }],
+  })
+  backend.sendMessage = async () => { throw new Error('must not send') }
+  await assert.rejects(runtime.deliverFeedback(parent, { repo: f.root, taskId: 1, text: 'LEGACY B', source: { sessionId: 'lead-1', messageId: 'm-B' } }), error => {
+    const message = String(error.message)
+    return /未确认|uncertain/.test(message) && message.includes('repair-9') && message.includes('child')
+  }, 'the non-feedback blocker is named by its operationId, phase and child')
+  assert.equal(backend.calls.filter(c => c.type === 'send').length, 0, 'nothing is sent past the unreconciled blocker')
+  const task = new Taskflow(f.root).get(1)
+  assert.equal(task.operations['repair-9'].state, 'uncertain')
+  assert.equal(task.operations['fb-1-1'], undefined)
+  assert.equal(task.operations['fb-1-2'], undefined)
+})
+
+test('feedback backlog caps the return at 100 entries and reports omittedCount', async t => {
+  const { root, backend, runtime, parent } = ready(t)
+  const signal = new AbortController().signal
+  // 101 feedback events saved while no implement binding exists: all without operations.
+  for (let i = 1; i <= 101; i++) {
+    const saved = await runtime.deliverFeedback(parent, { repo: root, taskId: 1, text: `积压 ${i}`, source: { sessionId: 'lead-1', messageId: `m-${i}` } })
+    assert.equal(saved.delivered, false)
+  }
+  await runtime.dispatch({ repo: root, taskId: 1, role: 'implement', operationId: 'op0', prompt: '实现', cwd: root }, parent, signal)
+  const result = await runtime.deliverFeedback(parent, { repo: root, taskId: 1, text: '触发交接', source: { sessionId: 'lead-1', messageId: 'm-final' } })
+  assert.equal(result.delivered, true)
+  assert.equal(result.feedbackVersion, 102)
+  assert.equal(result.operationId, 'fb-1-102', 'the top-level outcome stays bound to this call\'s source event')
+  assert.equal(backend.calls.filter(c => c.type === 'send').length, 101, 'every backlog event is really processed, not just reported')
+  assert.equal(result.backlog.length, 100)
+  assert.equal(result.omittedCount, 1)
+  assert.equal(result.backlog[0].operationId, 'fb-1-1')
+  assert.equal(result.backlog[99].operationId, 'fb-1-100')
+  assert.ok(result.backlog.every(e => !('body' in e) && !('prompt' in e)), 'backlog entries stay bounded: ids and states only')
+})
