@@ -6,6 +6,7 @@ import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { locateRepository } from '../src/infrastructure/git/repository.ts'
 import { GitProjectStore, initializeProject } from '../src/infrastructure/git/store.ts'
+import * as storage from '../src/infrastructure/git/store.ts'
 import { createLocalTask } from '../src/backends/local/index.ts'
 import { repoFixture } from './helpers.ts'
 import { actor, config, createEnvelope } from './local-fixture.ts'
@@ -180,3 +181,31 @@ test('repository_paths_remain_distinct_on_case_sensitive_filesystems', async t =
   const lower = await locateRepository(join(f.root, 'caseprobe'))
   assert.notEqual(upper.commonDir, lower.commonDir)
 })
+
+test('metadata_branch_guard_parses_git_231_porcelain_lines', () => {
+  assert.ok('metadataBranchCheckedOut' in storage, 'line-based worktree guard must be available')
+  const parse = storage.metadataBranchCheckedOut
+  if (typeof parse !== 'function') throw new Error('expected worktree guard parser')
+  const oid = 'a'.repeat(40)
+  const attached = ['worktree opaque path with spaces', 'HEAD ' + oid, 'branch refs/heads/main', '']
+  const otherRecords = ['worktree opaque bare', 'bare', '', 'worktree opaque detached', 'HEAD ' + oid, 'detached', 'locked branch refs/heads/ov-taskflow', 'prunable refs/heads/ov-taskflow', '']
+  assert.equal(parse([...attached, ...otherRecords, ''].join('\r\n')), false)
+  assert.equal(parse(['worktree opaque metadata', 'HEAD ' + oid, 'branch refs/heads/ov-taskflow', ''].join('\r\n')), true)
+  assert.equal(parse(['worktree opaque extra', 'HEAD ' + oid, 'branch refs/heads/ov-taskflow-extra', ''].join('\n')), false)
+  for (const output of ['', 'unknown output', 'worktree opaque\nHEAD ' + oid, 'worktree opaque\nbare\nunexpected field', 'worktree opaque\nHEAD not-an-oid\ndetached', 'worktree opaque\nHEAD ' + oid + '\nbranch refs/heads/main\0']) {
+    assert.throws(() => parse(output), /worktree_porcelain_unparseable/)
+  }
+})
+
+for (const targetBranch of ['missing-target', 'release']) {
+  test('transact_refuses_target_branch_change_without_publishing_' + targetBranch, async t => {
+    const f = await repoFixture(t), repo = await locateRepository(f.root)
+    f.git(['branch', 'release'])
+    await initializeProject(repo, config, actor)
+    const store = await GitProjectStore.open(repo), before = await store.read()
+    await assert.rejects(store.transact(before.tip, draft => { draft.config.repository.targetBranch = targetBranch }), /capability_missing:.*explicit retarget.*migration/)
+    assert.equal(f.git(['rev-parse', 'refs/heads/ov-taskflow']), before.tip)
+    assert.deepEqual(await store.read(), before)
+    assert.deepEqual(await (await GitProjectStore.open(repo)).read(), before)
+  })
+}

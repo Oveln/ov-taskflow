@@ -31,9 +31,40 @@ async function withLock<T>(repo: RepositoryIdentity, update: () => Promise<T>): 
   try { await lock.writeFile(JSON.stringify({ pid: process.pid, createdAt: new Date().toISOString() })); return await update() }
   finally { await lock.close(); await rm(join(dir, 'write.lock')) }
 }
+/** Git 2.31 porcelain is line based. Worktree paths and optional reasons stay opaque. */
+export function metadataBranchCheckedOut(output: string): boolean {
+  const text = output.replaceAll('\r\n', '\n')
+  const invalid = (): never => { throw new Error('worktree_porcelain_unparseable: refusing metadata mutation') }
+  if (/[\0\r]/.test(text)) invalid()
+  let records = 0, active = false, hasHead = false, occupied = false
+  let mode: 'bare' | 'detached' | 'branch' | null = null
+  const finish = (): void => {
+    if (active && (mode === null || (mode === 'bare' ? hasHead : !hasHead))) invalid()
+    active = false; hasHead = false; mode = null
+  }
+  for (const line of text.split('\n')) {
+    if (line === '') { finish(); continue }
+    if (line.startsWith('worktree ')) {
+      if (active || line.length === 'worktree '.length) invalid()
+      active = true; records++; continue
+    }
+    if (!active) invalid()
+    if (/^HEAD (?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(line)) {
+      if (hasHead || mode === 'bare') invalid()
+      hasHead = true
+    } else if (line === 'bare' || line === 'detached' || /^branch refs\/heads\/[^\x00-\x20\x7f]+$/.test(line)) {
+      if (mode !== null) invalid()
+      mode = line === 'bare' || line === 'detached' ? line : 'branch'
+      occupied ||= line === 'branch ' + METADATA_REF
+    } else if (line !== 'locked' && !line.startsWith('locked ') && line !== 'prunable' && !line.startsWith('prunable ')) invalid()
+  }
+  finish()
+  if (records === 0) invalid()
+  return occupied
+}
 async function assertWritableWorktrees(repo: RepositoryIdentity): Promise<void> {
-  const result = await git(repo.worktree, ['worktree', 'list', '--porcelain', '-z'])
-  if (result.split('\0').some(field => field === 'branch ' + METADATA_REF)) throw new Error('metadata_branch_checked_out: release the metadata branch before mutation')
+  const result = await git(repo.worktree, ['worktree', 'list', '--porcelain'])
+  if (metadataBranchCheckedOut(result)) throw new Error('metadata_branch_checked_out: release the metadata branch before mutation')
 }
 async function refTip(repo: RepositoryIdentity): Promise<Oid | null> {
   const result = await runGit(repo.worktree, ['rev-parse', '--verify', '--quiet', METADATA_REF])
@@ -155,6 +186,7 @@ export class GitProjectStore implements StorePort {
       const value = update(draft)
       if (value instanceof Promise) throw new Error('invalid_request: transaction callback must be synchronous')
       if (JSON.stringify(draft.project) !== JSON.stringify(before.project) || draft.tip !== before.tip || JSON.stringify(draft.repository) !== JSON.stringify(before.repository)) throw new Error('invalid_request: project identity and snapshot tip are program-owned')
+      if (draft.config.repository.targetBranch !== before.config.repository.targetBranch) throw new Error('capability_missing: target branch changes require explicit retarget/migration')
       draft.project.revision += 1
       if (JSON.stringify(draft.config) !== JSON.stringify(before.config)) {
         if (draft.config.backend.type !== before.config.backend.type) throw new Error('capability_missing: backend changes require explicit migration')
