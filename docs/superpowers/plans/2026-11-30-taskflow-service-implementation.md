@@ -44,11 +44,11 @@
 | M4 Forgejo | 同上 C4–C5 | 独立能力检测与契约测试，受控实例集成 |
 | M5 兼容与宿主实测 | 同上 C6–C7 | DSH 薄适配、另一 Harness 实测、完整包与迁移验收 |
 
-- [ ] M1：核心 CLI 与 migration fixture 通过，未修改实际项目数据分支。
+- [ ] M1：核心 CLI 与 handover fixture 通过，未修改实际项目数据分支（旧账本迁移已取消）。
 - [ ] M2：无 DSH 的新目录中执行包内 CLI / Web / MCP，真实 agent 场景可恢复原实施者。
 - [ ] M3：fake HTTP 契约通过，并在用户指定的测试仓库完成真实集成；缺凭据只报告未验证。
 - [ ] M4：指定 Forgejo 实例完成独立集成，不能以 GitHub 测试代替。
-- [ ] M5：旧 writer 拒写、历史与产物完整、两宿主能力矩阵准确，用户另行批准后才切换现有安装。
+- [ ] M5：最终账本移交校验完整、两宿主能力矩阵准确，用户另行批准后才切换现有安装（旧账本迁移与旧 writer guard 已取消）。
 
 ## 2. 文件与发布边界
 
@@ -62,7 +62,7 @@
 | `service/src/domain/{workflow,review,decisions}.ts` | 纯状态、审核、决定规则 | A3 |
 | `service/src/engine/{operations,advance}.ts` | 意图、回执、可执行动作与恢复 | A4 |
 | `service/src/application/{service,query}.ts` | 命令路由 / 授权 / 有界投影 | A3–B4 |
-| `service/src/migration/{legacy,handover}.ts` | 历史转换、旧写者保护、最终 tip 移交 | A5 |
+| `service/src/migration/handover.ts` | 最终 tip 冻结、所有者移交与回滚（旧账本迁移已取消） | A5 |
 | `service/src/infrastructure/{workspaces,processes,checks}.ts` | 工作区与实际子进程，不计算业务状态 | B1 / B3 |
 | `service/src/domain/acceptance.ts`、`service/src/application/merge.ts` | 验收材料与合并授权 / 事实 | B4 |
 | `service/src/server/{lifecycle,auth,http}.ts` | 单实例、能力凭据、只读浏览与命令端点 | B2 / B5 |

@@ -112,20 +112,12 @@ assert.equal((await reopened.advance(taskId, actor)).waitingFor, 'operation_unce
 
 ### Task A5: 最终账本移交（2026-11-30 裁定：Beta，破坏性更新可接受，旧账本迁移与旧 writer guard 取消）
 
-**Files:** Create: `service/src/migration/{legacy,handover}.ts`、`service/test/{migration,handover}.test.ts`、`service/test/fixtures/legacy/`；Modify: CLI migrate / transfer / recover 命令。兼容证据读取 [旧 store](../../../lib/store.js#L164)，生产代码不导入它。
+**Files:** Create: `service/src/migration/handover.ts`、`service/test/handover.test.ts`；Modify: CLI transfer / recover 命令。旧账本迁移已由 2026-11-30 Beta 裁定取消。
 
-**Interfaces:** Consumes: A1 schema、A2 store / Git transactions、A4 Operation。Produces: `planLegacyMigration(repo): Promise<MigrationPlan>`；`applyLegacyMigration(plan, confirmation): Promise<MigrationReceipt>`；`exportHandover(repo): Promise<HandoverManifest>`；`acceptHandover(repo, manifest): Promise<HandoverReceipt>`。清单必含 finalTip、owner、refs / artifact hashes 与全部未明操作集合。
+**Interfaces:** Consumes: A1 schema、A2 store / Git transactions、A4 Operation。Produces: `exportHandover(repo): Promise<HandoverManifest>`；`acceptHandover(repo, manifest): Promise<HandoverReceipt>`；`recoverHandover(repo): Promise<RecoveryReceipt>`；`rollbackHandover(repo, receipt): Promise<RollbackReceipt>`。清单必含 finalTip、owner、refs / history、artifact hashes / bytes 与全部未明操作集合。
 
-- [ ] **Step 1: 写失败测试。** `dry_run_changes_no_ref`、`history_revisions_and_artifacts_survive`、`old_writer_refuses_guard_version_3`、`migration_crash_reopens_same_stage`、`stale_clone_cannot_take_over_without_final_tip`；v1 历史 ready 不伪装新 ready，旧 done / 显示任务号保留。
-
-```ts
-assert.equal(await f.git(['rev-parse', 'refs/heads/taskflow-ledger']), beforeTip);
-assert.equal(await f.git(['merge-base', '--is-ancestor', beforeTip, receipt.newTip]), '');
-assert.equal(guard.version, 3);
-assert.equal(takeover.error.code, 'final_ledger_required');
-```
-
-- [ ] **Step 2: 红测试。** `pnpm --dir service test migration handover`；预期未实现转换 / 接管约束失败。
-- [ ] **Step 3: 实现。** 显式停旧写者，备份 refs / artifact 清单；新 tip 以旧 tip 为 parent，受控 ref 事务发布新分支和旧入口 guard；保留旧 IDs / SHA / operationId / 原文 / DSH namespace。dry-run 纯读。移交先冻结旧 writer 导出 finalTip，再校验完整链 / Operations / refs / 必要产物，CAS owner；拿不到最终账本只读，不允许“force takeover”跳过不明副作用。新模式外部 effects 后 rollback 返回 needs_reconciliation，不声称撤销平台。
-- [ ] **Step 4: 绿测试与 M1 验收。** 全部 A suites、typecheck / build；运行 fixture 上编译 bin migrate --dry-run / apply，随后用真实旧 Node-only writer 尝试写 guard 必须失败。只在临时仓库运行，不迁移当前项目。
-- [ ] **Step 5: 提交。** `feat: migrate legacy ledger with guarded writer handover`；记录 M1 capabilities，远端 / 模型派发未实现。
+- [ ] **Step 1: 写失败测试。** `handover_manifest_freezes_final_tip_and_unknown_operations`、`history_revisions_and_artifacts_survive_handover`、`stale_clone_cannot_take_over_without_final_tip`、`handover_cas_owner_and_refuses_partial_manifest`、`migration_is_explicitly_unsupported`；另覆盖重复/遗漏产物、shallow 拒绝、owner 冲突、CAS 失败、崩溃后 pending 恢复、CLI transfer / recover。
+- [ ] **Step 2: 红测试。** `pnpm --dir service test handover cli`；预期未实现移交 / 接管约束失败。
+- [ ] **Step 3: 实现。** 导出为纯读并冻结 finalTip / owner / refs / 完整历史 / 产物 / 未明操作；接收方必须已含 finalTip 与完整链，逐项校验后以旧 OID 为 CAS 发布单一 owner 变更提交，再认领本机身份；任何缺失、重复或未知条目保持只读并返回 final_ledger_required，不允许强夺。崩溃留下 pending 记录，可幂等续接或回滚；外部副作用后 rollback 返回 needs_reconciliation，不声称撤销平台。ref 变更前复用已检出分支守卫。旧 refs/heads/taskflow-ledger 直接忽略，`migrate` 明确报不支持。
+- [ ] **Step 4: 绿测试与 M1 验收。** 全部 A suites、typecheck / build；临时仓库上编译 bin 跑 init / create / status / transfer export，完整清单接管成功、陈旧副本 final_ledger_required、`migrate` 拒绝且 refs 不变。只在临时仓库运行。
+- [ ] **Step 5: 提交。** `feat: hand over final ledger with guarded ownership`；记录 M1 capabilities，远端 / 模型派发未实现。
