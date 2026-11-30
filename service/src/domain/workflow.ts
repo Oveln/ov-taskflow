@@ -1,4 +1,5 @@
 import type { WorkflowPolicy } from '../contracts/config.ts'
+import type { ProjectSnapshot } from '../contracts/backend.ts'
 import type { Action, Blocker, DecisionNeed, DecisionRequest, Task, VersionStamp, WaitingFor, WorkflowPhase, WorkflowState } from '../contracts/model.ts'
 import { compareTime, currentDelivery, digest, evidenceAtLeast, own, reviewRequestsChanges, reviewsSatisfied, stampMatches } from './review.ts'
 
@@ -22,6 +23,11 @@ export interface WorkflowProjection {
   blockers: Blocker[]
   needsDecision: DecisionNeed[]
   actions: Action[]
+}
+/** Snapshot facts shared by persisted transitions and read-only projections. */
+export function factsFromSnapshot(snapshot: ProjectSnapshot, task: Task, workflow: WorkflowState): WorkflowFacts {
+  const pullRequests = Object.values(snapshot.localPullRequests).filter(pr => pr.taskKey === task.taskKey)
+  return { workflow, configRevision: snapshot.project.configRevision, nativeState: task.nativeState, acceptanceStarted: task.acceptancePlanId !== null, nativeMerged: pullRequests.some(pr => pr.state === 'merged'), nativePullRequestState: pullRequests[0]?.state }
 }
 export function currentStamp(task: Task, facts: WorkflowFacts): VersionStamp { return { ...facts.workflow.stamp, taskVersion: task.taskVersion, configRevision: facts.configRevision, targetRef: task.target.targetRef, baseOid: task.target.baseOid } }
 export function requestContentHash(workflow: WorkflowState, kind: DecisionRequest['kind'], stamp: VersionStamp): string | undefined {
@@ -72,7 +78,7 @@ export function deriveWorkflow(task: WorkflowTask, facts: WorkflowFacts, policy:
   else if (!checksSatisfied(workflow, stamp, policy)) { phase = 'checks'; waitingFor = 'external' }
   else {
     allGates = true; phase = 'ready'; waitingFor = 'none'
-    if (facts.acceptanceStarted) {
+    if (!policy.acceptanceRequired || facts.acceptanceStarted) {
       const material = Object.values(workflow.acceptanceRuns).some(run => run.planId === task.acceptancePlanId && own(workflow.acceptancePlans, run.planId) && run.state === 'running' && run.revisionId === stamp.revisionId && run.head === stamp.head && stampMatches(run.stamp, stamp) && run.policyDigest === digest(policy)) && facts.acceptanceFresh === true
       if (policy.acceptanceRequired && !material) { phase = 'awaiting_acceptance_material'; waitingFor = 'harness_dispatch' }
       else if (policy.acceptanceRequired && !approved(workflow, 'acceptance', stamp, policy)) { phase = 'awaiting_acceptance'; waitingFor = 'user_acceptance' }
@@ -80,6 +86,9 @@ export function deriveWorkflow(task: WorkflowTask, facts: WorkflowFacts, policy:
         phase = 'merge_pending'; waitingFor = approved(workflow, 'merge', stamp, policy) ? 'external' : 'user_decision'
         if (approved(workflow, 'merge', stamp, policy) && facts.verifiedMerge?.verified && stampMatches(facts.verifiedMerge.stamp, stamp)) { phase = 'delivered'; waitingFor = 'none' }
       }
+    } else {
+      blockers.push({ code: 'missing_evidence', detail: 'unfrozen acceptance plan: required before acceptance can start' })
+      waitingFor = 'external'
     }
   }
   const needsDecision = Object.values(workflow.decisionRequests).filter(request => request.state === 'pending' && requestIsCurrent(workflow, request, stamp, policy)).slice(0, 100).map(request => ({ requestId: request.requestId, kind: request.kind, reason: 'pending ' + request.kind + ' decision' }))

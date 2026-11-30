@@ -5,7 +5,7 @@ import type { Query, QueryResult, ResultProjection } from '../contracts/commands
 import { querySchema } from '../contracts/commands.ts'
 import { git, runGit } from '../infrastructure/git/runner.ts'
 import { boundAssignment, BusinessError, compareTime, own } from '../domain/review.ts'
-import { currentStamp, deriveWorkflow } from '../domain/workflow.ts'
+import { currentStamp, deriveWorkflow, factsFromSnapshot } from '../domain/workflow.ts'
 import type { JsonValue } from '../contracts/model.ts'
 
 export function projectQuery(snapshot: ProjectSnapshot, input: Query, actorInput: ActorContext): QueryResult {
@@ -19,7 +19,7 @@ export function projectQuery(snapshot: ProjectSnapshot, input: Query, actorInput
   if (!task) return failure('not_found', 'task not found')
   const workflow = own(snapshot.workflows, task.taskKey)
   if (!workflow) throw new Error('corrupt_metadata: task workflow missing')
-  const facts = { workflow, configRevision: snapshot.project.configRevision, acceptanceStarted: task.acceptancePlanId !== null, nativeMerged: Object.values(snapshot.localPullRequests).some(pr => pr.taskKey === task.taskKey && pr.state === 'merged'), nativePullRequestState: Object.values(snapshot.localPullRequests).find(pr => pr.taskKey === task.taskKey)?.state }
+  const facts = factsFromSnapshot(snapshot, task, workflow)
   const derived = deriveWorkflow(task, facts, snapshot.config.workflow)
   const projection: ResultProjection = { projectId: snapshot.project.projectId, taskId: task.taskId, taskVersion: task.taskVersion, configRevision: snapshot.project.configRevision, nativeState: task.nativeState, workflowPhase: derived.phase, freshness: { source: 'local', fetchedAt: task.updatedAt, stale: false }, waitingFor: derived.waitingFor, blockers: derived.blockers.slice(0, 100), needsDecision: derived.needsDecision, nextActions: derived.actions.slice(0, 100).map(action => ({ actionId: action.actionId, kind: action.kind, label: null })) }
   if (query.kind === 'status') return { ok: true, data: { taskId: task.taskId, taskKey: task.taskKey, title: task.title.slice(0, 4096), body: task.body.slice(0, 4096), omittedCount: Math.max(0, task.title.length - 4096) + Math.max(0, task.body.length - 4096), target: task.target, compliance: derived.compliance }, projection }

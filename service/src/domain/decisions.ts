@@ -4,7 +4,7 @@ import { commandEnvelopeSchema } from '../contracts/commands.ts'
 import type { ActorContext, Task, Transition, VersionStamp } from '../contracts/model.ts'
 import { actorContextSchema, transitionSchema } from '../contracts/model.ts'
 import { boundAssignment, digest, evidenceAtLeast, own, put, reject, submitReview } from './review.ts'
-import { currentStamp, deriveWorkflow, requestIsCurrent } from './workflow.ts'
+import { currentStamp, deriveWorkflow, factsFromSnapshot, requestIsCurrent } from './workflow.ts'
 
 export interface DecisionContext { now: string; idSeed: string }
 /**
@@ -34,7 +34,7 @@ export function decide(snapshot: ProjectSnapshot, input: CommandEnvelope, actorI
     }
   }
   const task: Task = structuredClone(originalTask), workflow = structuredClone(originalWorkflow), policy = snapshot.config.workflow
-  const stamp = currentStamp(task, { workflow, configRevision: snapshot.project.configRevision })
+  const stamp = currentStamp(task, factsFromSnapshot(snapshot, task, workflow))
   if (!envelope.expectedVersion || Object.keys(stamp).some(key => envelope.expectedVersion![key as keyof VersionStamp] !== stamp[key as keyof VersionStamp])) reject('stale_version', 'command does not match current task inputs')
   if (snapshot.repository.targetRef !== task.target.targetRef || snapshot.repository.baseOid !== task.target.baseOid) reject('stale_version', 'target Git facts changed; revalidation required')
   const now = context?.now ?? snapshot.project.createdAt
@@ -87,7 +87,7 @@ export function decide(snapshot: ProjectSnapshot, input: CommandEnvelope, actorI
     }
     case 'delivery.submit': {
       const assignment = boundAssignment(workflow, actor, 'implement', stamp)
-      const projection = deriveWorkflow(task, { workflow, configRevision: snapshot.project.configRevision }, policy)
+      const projection = deriveWorkflow(task, factsFromSnapshot(snapshot, task, workflow), policy)
       if (projection.phase === 'awaiting_design' || projection.phase === 'awaiting_design_decision') reject('stale_version', 'design decision required before implementation delivery')
       if (own(workflow.deliveries, command.revisionId)) reject('stale_version', 'delivery revision already exists')
       if (command.baseOid !== stamp.baseOid || command.targetRef !== stamp.targetRef) reject('stale_version', 'delivery target or base differs from frozen input')
@@ -117,7 +117,7 @@ export function decide(snapshot: ProjectSnapshot, input: CommandEnvelope, actorI
   workflow.stamp.taskVersion = task.taskVersion
   workflow.stamp.configRevision = snapshot.project.configRevision
   workflow.updatedAt = now
-  const projection = deriveWorkflow(task, { workflow, configRevision: snapshot.project.configRevision }, policy)
+  const projection = deriveWorkflow(task, factsFromSnapshot(snapshot, task, workflow), policy)
   workflow.phase = projection.phase; workflow.waitingFor = projection.waitingFor; workflow.blockers = projection.blockers
   const eventId = nextId('event')
   return transitionSchema.parse({ entityChanges: [{ entity: 'task', id: String(task.taskId), change: 'upsert', value: task }, { entity: 'workflow', id: task.taskKey, change: 'upsert', value: workflow }], events: [{ eventId, taskKey: task.taskKey, type: command.kind, revisionId: workflow.stamp.revisionId, at: now, payload: { requestId: envelope.requestId, actorId: actor.principalId } }], actions: projection.actions })

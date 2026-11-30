@@ -128,6 +128,37 @@ test('a4_advance_stub_preserves_derived_phase_and_cannot_execute', async () => {
   assert.deepEqual(after, status)
 })
 
+test('task_create_freezes_supplied_acceptance_plan_in_same_commit', async t => {
+  const f = await setup(t), before = await f.store.read(), envelope = createEnvelope('with-acceptance-plan')
+  if (envelope.command.kind !== 'task.create') throw new Error('fixture')
+  const acceptance = { kind: 'cli' as const, deliverableEvidence: 'reproducible CLI output', demoCommand: 'node demo.mjs', environment: 'Node 24', checklist: ['prints expected output'] }
+  envelope.command.acceptance = acceptance
+  assert.equal((await f.app.execute(envelope, actor)).ok, true)
+  const after = await f.store.read(), task = after.localTasks['1']!, workflow = after.workflows['task-1']!
+  assert.ok(task.acceptancePlanId)
+  assert.match(task.acceptancePlanId, /^acceptance-plan-\d+$/)
+  assert.deepEqual(workflow.acceptancePlans[task.acceptancePlanId], { ...acceptance, planId: task.acceptancePlanId, taskKey: task.taskKey, frozenAt: f.now })
+  assert.equal(f.repo.git(['rev-list', '--count', before.tip + '..' + after.tip]), '1')
+  const storedTask = JSON.parse(f.repo.git(['show', after.tip + ':tasks/1.json']))
+  const storedWorkflow = JSON.parse(f.repo.git(['show', after.tip + ':workflow/task-1/state.json']))
+  assert.equal(storedTask.acceptancePlanId, task.acceptancePlanId)
+  assert.deepEqual(storedWorkflow.acceptancePlans[task.acceptancePlanId], workflow.acceptancePlans[task.acceptancePlanId])
+})
+
+test('context_query_returns_current_bound_assignment_and_refuses_mismatch', async () => {
+  const f = scenario(), before = structuredClone(f.snapshot)
+  const app = createApplication({ store: { read: async () => structuredClone(f.snapshot), transact: async () => { throw new Error('context must not transact') } }, clock: { now: () => f.task.createdAt }, ids: { next: prefix => prefix }, backends: { get: () => { throw new Error('context must not execute') } }, workspace: null, executor: null })
+  const assignmentId = f.reviewer.assignmentId!
+  const result = await app.query({ kind: 'context', taskId: 1, assignmentId }, f.reviewer)
+  const context = unwrap<{ assignment: unknown; stamp: unknown }>(result)
+  assert.deepEqual(context.assignment, f.facts.workflow.assignments[assignmentId])
+  assert.deepEqual(context.stamp, f.facts.workflow.stamp)
+  const mismatch = await app.query({ kind: 'context', taskId: 1, assignmentId: 'implement' }, f.reviewer)
+  assert.equal(mismatch.ok, false)
+  if (!mismatch.ok) assert.equal(mismatch.error.code, 'authorization_required')
+  assert.deepEqual(f.snapshot, before)
+})
+
 test('oversized_application_input_returns_invalid_request_without_publishing', async t => {
   const f = await setup(t), before = await f.store.read(), envelope = createEnvelope('oversized-app')
   if (envelope.command.kind !== 'task.create') throw new Error('fixture')

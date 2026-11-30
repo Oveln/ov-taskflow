@@ -2,9 +2,10 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import type { Command, CommandEnvelope } from '../src/contracts/commands.ts'
-import type { Finding, WorkflowState } from '../src/contracts/model.ts'
+import type { Finding, Task, WorkflowState } from '../src/contracts/model.ts'
 import { decide } from '../src/domain/decisions.ts'
 import { deriveWorkflow } from '../src/domain/workflow.ts'
+import { projectQuery } from '../src/application/query.ts'
 import { scenario } from './helpers.ts'
 
 function envelope(f: ReturnType<typeof scenario>, command: Command, requestId = 'command-1'): CommandEnvelope {
@@ -147,6 +148,42 @@ test('missing_decision_record_fails_closed_as_evidence_instead_of_throwing', () 
   const f = scenario({ policy: { designRequired: true } })
   f.facts.workflow.decisions = {}
   assert.equal(deriveWorkflow(f.task, f.facts, f.policy).phase, 'awaiting_design_decision')
+})
+
+function assertPersistedProjection(f: ReturnType<typeof scenario>, transition: ReturnType<typeof decide>): WorkflowState {
+  const workflow = changedWorkflow(transition), after = structuredClone(f.snapshot)
+  after.localTasks['1'] = transition.entityChanges.find(change => change.entity === 'task')!.value as Task
+  after.workflows['task-1'] = workflow
+  const query = projectQuery(after, { kind: 'status', taskId: 1, cursor: null, limit: 10 }, f.lead)
+  assert.equal(query.ok, true)
+  if (!query.ok) throw new Error('query must succeed')
+  assert.equal(workflow.phase, query.projection.workflowPhase)
+  assert.equal(workflow.waitingFor, query.projection.waitingFor)
+  assert.deepEqual(workflow.blockers, query.projection.blockers)
+  return workflow
+}
+
+test('decide_persists_frozen_acceptance_phase_consistent_with_query', () => {
+  const f = scenario()
+  f.task.acceptancePlanId = 'acceptance-plan'
+  f.facts.workflow.acceptancePlans['acceptance-plan'] = { planId: 'acceptance-plan', taskKey: 'task-1', kind: 'cli', deliverableEvidence: 'reproducible output', demoCommand: 'node demo.mjs', environment: null, checklist: ['correct output'], frozenAt: f.task.createdAt }
+  const command = envelope(f, { kind: 'review.submit', taskId: 1, revisionId: 'revision-1', verdict: 'approve', findings: [], resolutions: [], evidenceLevel: 'assignment-scoped' })
+  const transition = decide(f.snapshot, command, f.reviewer)
+  assert.equal(changedWorkflow(transition).phase, 'awaiting_acceptance_material')
+  assertPersistedProjection(f, transition)
+})
+
+test('decide_persists_native_state_blockers_and_waiting_like_query', () => {
+  for (const state of ['issue_closed', 'pr_closed', 'pr_merged'] as const) {
+    const f = scenario()
+    if (state === 'issue_closed') f.task.nativeState = 'closed'
+    else f.snapshot.localPullRequests.pr = { localPullRequestId: 'pr', taskKey: 'task-1', backendRef: { ...f.task.backendRef, objectType: 'pr' }, sourceBranch: 'task/1', targetRef: f.task.target.targetRef, head: f.facts.workflow.stamp.head!, baseOid: f.task.target.baseOid, state: state === 'pr_closed' ? 'closed' : 'merged', createdAt: f.task.createdAt, updatedAt: f.task.updatedAt }
+    const transition = decide(f.snapshot, envelope(f, { kind: 'control', taskId: 1, action: 'resume', reason: 'record current state' }), f.lead)
+    const workflow = changedWorkflow(transition)
+    assert.equal(workflow.waitingFor, 'external', state)
+    if (state !== 'pr_merged') assert.ok(workflow.blockers.some(blocker => blocker.code === 'closed_externally'), state)
+    assertPersistedProjection(f, transition)
+  }
 })
 
 test('pure_decide_is_repeatable_and_feedback_text_is_verbatim', () => {
