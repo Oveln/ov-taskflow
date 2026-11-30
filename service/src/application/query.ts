@@ -10,7 +10,7 @@ import type { JsonValue } from '../contracts/model.ts'
 
 export function projectQuery(snapshot: ProjectSnapshot, input: Query, actorInput: ActorContext): QueryResult {
   const parsed = querySchema.safeParse(input), actorParsed = actorContextSchema.safeParse(actorInput)
-  const failure = (code: 'invalid_request' | 'authorization_required' | 'not_found' | 'capability_missing', message: string): QueryResult => ({ ok: false, error: { code, message, detail: null }, projection: null })
+  const failure = (code: 'invalid_request' | 'invalid_config' | 'authorization_required' | 'not_found' | 'capability_missing', message: string): QueryResult => ({ ok: false, error: { code, message, detail: null }, projection: null })
   if (!parsed.success) return failure('invalid_request', 'invalid query')
   if (!actorParsed.success) return failure('authorization_required', 'unsupported actor context')
   const query = parsed.data, actor = actorParsed.data
@@ -18,9 +18,17 @@ export function projectQuery(snapshot: ProjectSnapshot, input: Query, actorInput
   const task = own(snapshot.localTasks, String(query.taskId))
   if (!task) return failure('not_found', 'task not found')
   const workflow = own(snapshot.workflows, task.taskKey)
-  if (!workflow) throw new Error('corrupt_metadata: task workflow missing')
+  if (!workflow) return failure('invalid_config', 'task workflow missing')
   const facts = factsFromSnapshot(snapshot, task, workflow)
   const derived = deriveWorkflow(task, facts, snapshot.config.workflow)
+  const operations = Object.values(snapshot.operations).filter(op => op.taskId === task.taskId || op.taskId === undefined && op.target.nativeRef?.nativeId === task.backendRef.nativeId && op.target.nativeRef.project === task.backendRef.project && op.target.nativeRef.instance === task.backendRef.instance && op.target.nativeRef.type === task.backendRef.type && op.target.nativeRef.objectType === task.backendRef.objectType)
+  if (operations.some(op => op.state === 'uncertain' || op.state === 'in_flight')) {
+    derived.waitingFor = 'operation_uncertain'
+    derived.blockers.push({ code: 'uncertain_operation', detail: 'persisted operation awaits conclusive evidence; do not resend' })
+    derived.actions = []
+  } else {
+    derived.actions = derived.actions.filter(action => !operations.some(op => op.action?.actionId === action.actionId || op.state === 'planned'))
+  }
   const projection: ResultProjection = { projectId: snapshot.project.projectId, taskId: task.taskId, taskVersion: task.taskVersion, configRevision: snapshot.project.configRevision, nativeState: task.nativeState, workflowPhase: derived.phase, freshness: { source: 'local', fetchedAt: task.updatedAt, stale: false }, waitingFor: derived.waitingFor, blockers: derived.blockers.slice(0, 100), needsDecision: derived.needsDecision, nextActions: derived.actions.slice(0, 100).map(action => ({ actionId: action.actionId, kind: action.kind, label: null })) }
   if (query.kind === 'status') return { ok: true, data: { taskId: task.taskId, taskKey: task.taskKey, title: task.title.slice(0, 4096), body: task.body.slice(0, 4096), omittedCount: Math.max(0, task.title.length - 4096) + Math.max(0, task.body.length - 4096), target: task.target, compliance: derived.compliance }, projection }
   if (query.kind === 'context') {

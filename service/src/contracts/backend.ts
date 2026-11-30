@@ -170,6 +170,7 @@ export const requestRecordSchema = z.strictObject({
   actorId: idSchema,
   taskId: z.number().int().positive(),
   operationId: idSchema,
+  operationIds: z.array(idSchema).optional(),
   result: jsonValueSchema,
 })
 export type RequestRecord = z.infer<typeof requestRecordSchema>
@@ -204,6 +205,12 @@ export interface TaskBackend {
   inspect(operation: Operation): Promise<ExternalOutcome>
   getPullRequest(ref: BackendRef): Promise<NativePullRequest>
   getChecks(ref: BackendRef, head: Oid): Promise<NativeCheck[]>
+}
+
+/** External execution port; adapters supply evidence, not a business phase. */
+export interface OperationExecutor {
+  execute(op: Operation, signal?: AbortSignal): Promise<ExternalOutcome>
+  inspect(op: Operation): Promise<ExternalOutcome>
 }
 
 export interface GitProjectStore {

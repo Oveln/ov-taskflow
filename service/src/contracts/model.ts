@@ -482,9 +482,41 @@ export const operationTargetSchema = z.strictObject({
 })
 export type OperationTarget = z.infer<typeof operationTargetSchema>
 
+export const actionKindSchema = z.enum([
+  'dispatch_assignment',
+  'prepare_workspace',
+  'run_checks',
+  'publish_delivery',
+  'request_decision',
+  'merge_delivery',
+  'sync_native',
+  'cleanup_workspace',
+  'notify_user',
+])
+export type ActionKind = z.infer<typeof actionKindSchema>
+
+export const actionSchema = z.strictObject({
+  actionId: idSchema,
+  kind: actionKindSchema,
+  stamp: versionStampSchema,
+  payload: jsonValueSchema,
+})
+export type Action = z.infer<typeof actionSchema>
+
+/** Frozen side-effect intent and evidence; local business receipts may already be completed. */
 export const operationSchema = z.strictObject({
   operationId: idSchema,
   requestDigest: contentHashSchema,
+  /** Optional additions keep A1-A3 ledger records readable. New external intents fill all fields. */
+  requestId: idSchema.optional(),
+  taskId: taskIdSchema.optional(),
+  taskKey: taskKeySchema.optional(),
+  action: actionSchema.optional(),
+  frozenRequest: jsonValueSchema.optional(),
+  claim: z.strictObject({ actorId: idSchema, role: roleSchema, taskId: taskIdSchema }).optional(),
+  lease: z.strictObject({ ownerInstanceId: idSchema, expiresAt: timestampSchema }).nullable().optional(),
+  history: z.array(z.strictObject({ outcome: externalOutcomeSchema, stale: z.boolean(), recordedAt: timestampSchema })).optional(),
+  completion: z.enum(['accepted', 'confirmed', 'completed']).optional(),
   stamp: versionStampSchema,
   target: operationTargetSchema,
   state: operationStateSchema,
@@ -535,27 +567,6 @@ export const workflowEventSchema = z.strictObject({
 })
 export type WorkflowEvent = z.infer<typeof workflowEventSchema>
 
-export const actionKindSchema = z.enum([
-  'dispatch_assignment',
-  'prepare_workspace',
-  'run_checks',
-  'publish_delivery',
-  'request_decision',
-  'merge_delivery',
-  'sync_native',
-  'cleanup_workspace',
-  'notify_user',
-])
-export type ActionKind = z.infer<typeof actionKindSchema>
-
-export const actionSchema = z.strictObject({
-  actionId: idSchema,
-  kind: actionKindSchema,
-  stamp: versionStampSchema,
-  payload: jsonValueSchema,
-})
-export type Action = z.infer<typeof actionSchema>
-
 /** A business transition: state changes embedded in one Git transaction, side effects only as actions. */
 export const transitionSchema = z.strictObject({
   entityChanges: z.array(entityChangeSchema),
@@ -603,7 +614,7 @@ export const blockerSchema = z.strictObject({
 })
 export type Blocker = z.infer<typeof blockerSchema>
 
-export const waitingForSchema = z.enum(['none', 'harness_dispatch', 'user_decision', 'user_acceptance', 'external'])
+export const waitingForSchema = z.enum(['none', 'harness_dispatch', 'user_decision', 'user_acceptance', 'external', 'operation_uncertain'])
 export type WaitingFor = z.infer<typeof waitingForSchema>
 
 export const decisionNeedSchema = z.strictObject({

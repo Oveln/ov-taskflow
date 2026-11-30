@@ -1,22 +1,26 @@
-import type { Application, ApplicationDeps, CommandEnvelope, CommandResult, Progress, Query, QueryResult } from '../contracts/commands.ts'
+import type { Application, ApplicationDeps, CommandEnvelope, CommandResult, Query, QueryResult } from '../contracts/commands.ts'
 import { commandEnvelopeSchema, commandResultSchema } from '../contracts/commands.ts'
 import type { ProjectSnapshot } from '../contracts/backend.ts'
-import type { ActorContext, Task, TaskId, WorkflowState } from '../contracts/model.ts'
+import type { ActorContext, Operation, Task, Transition, WorkflowState } from '../contracts/model.ts'
 import { actorContextSchema, taskSchema, workflowStateSchema } from '../contracts/model.ts'
 import { LocalTaskBackend } from '../backends/local/index.ts'
 import { decide } from '../domain/decisions.ts'
 import { BusinessError, digest, own, put, reject } from '../domain/review.ts'
 import { projectQuery } from './query.ts'
+import { currentStamp, deriveWorkflow, factsFromSnapshot } from '../domain/workflow.ts'
+import { applyTransition, prepareActions, sameStamp } from '../engine/operations.ts'
+import { createAdvance } from '../engine/advance.ts'
 
-const supported = new Set(['task.create', 'task.update', 'feedback', 'decision.record', 'review.submit', 'control'])
+const supported = new Set(['task.create', 'task.update', 'feedback', 'decision.record', 'review.submit', 'control', 'advance'])
 const known = new Set([...supported, 'task.adopt', 'assignment.transition', 'design.submit', 'delivery.submit', 'acceptance.submit', 'check.run', 'advance'])
 function failure(code: BusinessError['code'], message: string): CommandResult { return { ok: false, error: { code, message, detail: null }, projection: null } }
 function authorizeCreate(actor: ActorContext, snapshot: ProjectSnapshot): void { if (actor.role !== 'coordinator' || !actor.scopes.includes('*') && !actor.scopes.includes('project:' + snapshot.project.projectId)) reject('authorization_required', 'coordinator with project scope required for task.create') }
 function initializeWorkflow(task: Task, snapshot: ProjectSnapshot, now: string, id: string): WorkflowState {
   return workflowStateSchema.parse({ taskKey: task.taskKey, taskId: task.taskId, revisionId: id, phase: snapshot.config.workflow.designRequired ? 'awaiting_design' : 'implement', blockers: [], stamp: { taskVersion: task.taskVersion, requirementsVersion: 1, feedbackVersion: 0, configRevision: snapshot.project.configRevision, designHash: null, revisionId: null, head: null, targetRef: task.target.targetRef, baseOid: task.target.baseOid }, paused: false, waitingFor: 'harness_dispatch', assignments: {}, designs: {}, decisionRequests: {}, decisions: {}, deliveries: {}, reviews: {}, findings: {}, checkPlans: {}, checkAttempts: {}, acceptancePlans: {}, acceptanceRuns: {}, artifacts: {}, feedback: {}, updatedAt: now })
 }
-/** Local task / domain subset. Workspace, check execution and external operations await their ports. */
+/** Local business routing persists actions in its transaction; executors remain injected ports. */
 export function createApplication(deps: ApplicationDeps): Application {
+  const advance = createAdvance(deps)
   async function execute(input: CommandEnvelope, actorInput: ActorContext): Promise<CommandResult> {
     const rawKind: unknown = input?.command?.kind
     const parsed = commandEnvelopeSchema.safeParse(input)
@@ -24,7 +28,7 @@ export function createApplication(deps: ApplicationDeps): Application {
     const actorParsed = actorContextSchema.safeParse(actorInput)
     if (!actorParsed.success) return failure('authorization_required', 'unsupported actor context')
     const envelope = parsed.data, actor = actorParsed.data, command = envelope.command
-    if (!supported.has(command.kind)) return failure('capability_missing', command.kind + ' is not implemented in A3')
+    if (!supported.has(command.kind)) return failure('capability_missing', command.kind + ' is not implemented in this application stage')
     try {
       const snapshot = await deps.store.read()
       if (command.kind === 'task.create') authorizeCreate(actor, snapshot)
@@ -47,6 +51,7 @@ export function createApplication(deps: ApplicationDeps): Application {
       const transaction = await deps.store.transact(snapshot.tip, draft => {
         const now = deps.clock.now()
         let task: Task
+        let actionOperations: Operation[] = []
         if (command.kind === 'task.create') {
           authorizeCreate(actor, draft)
           if (!command.title.trim()) reject('invalid_request', 'title cannot be blank')
@@ -67,14 +72,18 @@ export function createApplication(deps: ApplicationDeps): Application {
           put(draft.events, eventId, { eventId, taskKey: task.taskKey, type: 'task.created', revisionId: null, at: now, payload: { requestId: envelope.requestId, taskId: task.taskId } })
         } else {
           if (!('taskId' in command)) throw new Error('unsupported_local_command')
-          const transition = decide(draft, envelope, actor, { now, idSeed: deps.ids.next('transition') })
-          for (const change of transition.entityChanges) {
-            if (change.change !== 'upsert') throw new Error('unsupported_domain_change')
-            if (change.entity === 'task') put(draft.localTasks, change.id, taskSchema.parse(change.value))
-            else if (change.entity === 'workflow') put(draft.workflows, change.id, workflowStateSchema.parse(change.value))
-            else throw new Error('unsupported_domain_entity')
-          }
-          for (const event of transition.events) put(draft.events, event.eventId, event)
+          const currentTask = own(draft.localTasks, String(command.taskId)), currentWorkflow = currentTask && own(draft.workflows, currentTask.taskKey)
+          if (!currentTask) reject('not_found', 'task not found')
+          if (!currentWorkflow) reject('invalid_config', 'task workflow missing')
+          let transition: Transition
+          if (command.kind === 'advance') {
+            if (actor.role !== 'coordinator' || !actor.scopes.includes('*') && !actor.scopes.includes('project:' + draft.project.projectId) && !actor.scopes.includes('task:' + command.taskId)) reject('authorization_required', 'advance requires coordinator with task scope')
+            const stamp = currentStamp(currentTask, factsFromSnapshot(draft, currentTask, currentWorkflow))
+            if (!envelope.expectedVersion || !sameStamp(envelope.expectedVersion, stamp)) reject('stale_version', 'advance inputs moved')
+            transition = { entityChanges: [], events: [], actions: deriveWorkflow(currentTask, factsFromSnapshot(draft, currentTask, currentWorkflow), draft.config.workflow).actions }
+          } else transition = decide(draft, envelope, actor, { now, idSeed: deps.ids.next('transition') })
+          applyTransition(draft, transition)
+          actionOperations = prepareActions(draft, envelope, transition, { actor, clock: deps.clock, ids: deps.ids })
           const changed = own(draft.localTasks, String(command.taskId))
           if (!changed) throw new Error('domain_task_missing')
           task = changed
@@ -82,13 +91,14 @@ export function createApplication(deps: ApplicationDeps): Application {
         const workflow = own(draft.workflows, task.taskKey)
         if (!workflow) throw new Error('domain_workflow_missing')
         const operationId = deps.ids.next('operation')
-        put(draft.operations, operationId, { operationId, requestDigest, stamp: { ...workflow.stamp }, target: { kind: 'task', nativeRef: task.backendRef, branchRef: null }, state: 'confirmed', attempts: 1, receipt: { status: 'confirmed', evidence: { source: 'git', detail: 'Local facts, workflow and request committed atomically', evidenceLevel: 'operator-attested', observedAt: now } }, owner: actor.principalId, createdAt: now, updatedAt: now })
+        put(draft.operations, operationId, { operationId, requestDigest, stamp: { ...workflow.stamp }, target: { kind: 'task', nativeRef: task.backendRef, branchRef: null }, state: 'confirmed', completion: 'completed', attempts: 1, receipt: { status: 'confirmed', evidence: { source: 'git', detail: 'Local facts, workflow and request committed atomically', evidenceLevel: 'operator-attested', observedAt: now } }, owner: actor.principalId, createdAt: now, updatedAt: now })
         const queried = projectQuery(draft, { kind: 'status', taskId: task.taskId, cursor: null, limit: 10 }, actor)
         if (!queried.ok) throw new Error('accepted_task_projection_failed')
-        const result: CommandResult = { ok: true, data: { taskId: task.taskId, taskKey: task.taskKey, operationId }, projection: queried.projection }
-        put(draft.requests, key, { requestId: envelope.requestId, digest: requestDigest, actorId: actor.principalId, taskId: task.taskId, operationId, result })
+        const result: CommandResult = { ok: true, data: { taskId: task.taskId, taskKey: task.taskKey, operationId, status: command.kind === 'advance' ? 'accepted' : 'completed', operationIds: actionOperations.map(op => op.operationId), packets: actionOperations.filter(op => op.action?.kind === 'dispatch_assignment' && op.state === 'planned').map(op => ({ operationId: op.operationId, action: op.action!, request: op.frozenRequest! })) }, projection: queried.projection }
+        put(draft.requests, key, { requestId: envelope.requestId, digest: requestDigest, actorId: actor.principalId, taskId: task.taskId, operationId, operationIds: actionOperations.map(op => op.operationId), result })
         return result
       })
+      if (command.kind === 'advance') await advance(command.taskId, actor)
       return transaction.value
     } catch (error) {
       if (error instanceof BusinessError) return failure(error.code, error.message)
@@ -101,11 +111,5 @@ export function createApplication(deps: ApplicationDeps): Application {
     }
   }
   async function query(input: Query, actor: ActorContext): Promise<QueryResult> { return projectQuery(await deps.store.read(), input, actor) }
-  /** A4-owned read-only stub: reports derived facts plus capability_missing; never executes work. */
-  async function advance(taskId: TaskId, actor: ActorContext): Promise<Progress> {
-    const result = await query({ kind: 'status', taskId, cursor: null, limit: 10 }, actor)
-    const projection = result.projection
-    return { taskId, taskVersion: projection?.taskVersion ?? 0, workflowPhase: projection?.workflowPhase ?? 'awaiting_design', waitingFor: 'external', blockers: [...(projection?.blockers ?? []), { code: 'capability_missing', detail: result.ok ? 'advance: A4-owned stub; execution unavailable, use query for the actual phase' : 'advance: ' + result.error.code }], needsDecision: projection?.needsDecision ?? [], nextActions: [] }
-  }
   return { execute, query, advance }
 }
