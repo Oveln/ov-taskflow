@@ -5,7 +5,11 @@ import { dirname, join } from 'node:path'
 import type { TestContext } from 'node:test'
 
 import type { CommandResult } from '../src/contracts/commands.ts'
-import type { Oid } from '../src/contracts/model.ts'
+import type { ActorContext, Oid, Task, VersionStamp, WorkflowState } from '../src/contracts/model.ts'
+import type { ProjectSnapshot } from '../src/contracts/backend.ts'
+import type { WorkflowPolicy } from '../src/contracts/config.ts'
+import type { WorkflowFacts } from '../src/domain/workflow.ts'
+import { createHash } from 'node:crypto'
 
 export interface RepoFixtureOptions {
   objectFormat?: 'sha1' | 'sha256'
@@ -72,4 +76,66 @@ export function unwrap<T>(result: CommandResult): T {
     throw new Error(`expected ok result, received ${result.error.code}: ${result.error.message}`)
   }
   return result.data as T
+}
+
+export interface ScenarioInput {
+  policy?: Partial<WorkflowPolicy>
+  task?: Partial<Task>
+  workflow?: Partial<WorkflowState>
+  stamp?: Partial<VersionStamp>
+  facts?: Partial<WorkflowFacts>
+}
+export interface WorkflowFixture {
+  task: Task
+  policy: WorkflowPolicy
+  facts: WorkflowFacts
+  snapshot: ProjectSnapshot
+  lead: ActorContext
+  implementer: ActorContext
+  reviewer: ActorContext
+  withStaleApproval: WorkflowFacts
+  withMissingCheck: WorkflowFacts
+  withAllEvidence: WorkflowFacts
+  withNativeCloseOnly: WorkflowFacts
+}
+
+/** Hand-built, deterministic evidence; none of its expected phases come from production derivation. */
+export function scenario(input: ScenarioInput = {}): WorkflowFixture {
+  const now = '2026-11-30T00:00:00Z', base = 'a'.repeat(40), head = 'b'.repeat(40)
+  const hash = (value: unknown): string => createHash('sha256').update(typeof value === 'string' ? value : JSON.stringify(value)).digest('hex')
+  const policy: WorkflowPolicy = { designRequired: false, reviewers: [{ id: 'behavior', focus: 'requirements' }], checks: [{ id: 'test', source: 'local', argv: ['node', '--test'] }], acceptanceRequired: true, maxActiveTasks: 4, maxRepairRounds: 3, minimumDecisionEvidence: 'operator-attested', ...input.policy }
+  const task: Task = { taskId: 1, taskKey: 'task-1', projectId: 'project', backendRef: { type: 'local', instance: 'project', project: 'project', objectType: 'issue', nativeId: '1' }, displayNumber: 1, title: 'task', body: 'requirements', nativeState: 'open', target: { targetRef: 'refs/heads/main', baseOid: base }, acceptancePlanId: null, managed: true, taskVersion: 1, createdAt: now, updatedAt: now, ...input.task }
+  const stamp: VersionStamp = { taskVersion: task.taskVersion, requirementsVersion: 1, feedbackVersion: 0, configRevision: 0, designHash: policy.designRequired ? hash('approved design') : null, revisionId: 'revision-1', head, targetRef: task.target.targetRef, baseOid: task.target.baseOid, ...input.stamp }
+  const policyDigest = hash(policy)
+  const session = (id: string) => ({ harness: 'test', installation: 'local', session: id })
+  const workflow: WorkflowState = { taskKey: task.taskKey, taskId: task.taskId, revisionId: 'input-1', phase: 'review', blockers: [], stamp, paused: false, waitingFor: 'none', assignments: {}, designs: {}, decisionRequests: {}, decisions: {}, deliveries: {}, reviews: {}, findings: {}, checkPlans: {}, checkAttempts: {}, acceptancePlans: {}, acceptanceRuns: {}, artifacts: {}, feedback: {}, updatedAt: now }
+  workflow.assignments.implement = { assignmentId: 'implement', taskKey: task.taskKey, role: 'implement', principalId: 'implementer', reviewerId: null, stamp: { ...stamp }, state: 'running', sessionRef: session('implement'), evidenceLevel: 'assignment-scoped', reason: null, preparedAt: now, updatedAt: now }
+  for (const line of policy.reviewers) {
+    const id = 'review-' + line.id
+    Object.defineProperty(workflow.assignments, id, { enumerable: true, configurable: true, writable: true, value: { assignmentId: id, taskKey: task.taskKey, role: 'review', principalId: 'reviewer-' + line.id, reviewerId: line.id, stamp: { ...stamp }, state: 'running', sessionRef: session(id), evidenceLevel: 'assignment-scoped', reason: null, preparedAt: now, updatedAt: now } })
+    Object.defineProperty(workflow.reviews, id, { enumerable: true, configurable: true, writable: true, value: { reviewId: id, taskKey: task.taskKey, revisionId: 'revision-1', assignmentId: id, stamp: { ...stamp }, policyDigest, verdict: 'approve', findingIds: [], evidenceLevel: 'assignment-scoped', submittedAt: now } })
+  }
+  workflow.deliveries['revision-1'] = { revisionId: 'revision-1', assignmentId: 'implement', taskKey: task.taskKey, branch: 'task/1', head, baseOid: base, targetRef: task.target.targetRef, stamp: { ...stamp }, policyDigest, requirementVersions: { requirementsVersion: stamp.requirementsVersion, feedbackVersion: stamp.feedbackVersion, designHash: stamp.designHash }, fixes: [], submittedAt: now }
+  if (policy.designRequired) {
+    workflow.designs.design = { designId: 'design', taskKey: task.taskKey, revisionId: 'input-1', designHash: stamp.designHash!, content: 'approved design', stamp: { ...stamp, revisionId: null, head: null }, policyDigest, evidenceLevel: 'assignment-scoped', submittedAt: now }
+    const decision = { decisionId: 'design-decision', requestId: 'design-request', verdict: 'approved' as const, evidenceLevel: 'operator-attested' as const, evidence: 'user message', decidedBy: 'lead', decidedAt: now }
+    workflow.decisions[decision.decisionId] = decision
+    workflow.decisionRequests['design-request'] = { requestId: 'design-request', taskKey: task.taskKey, kind: 'design', revisionId: 'input-1', contentHash: stamp.designHash!, head: null, targetRef: task.target.targetRef, policyDigest, stamp: { ...stamp, revisionId: null, head: null }, state: 'decided', decision, createdAt: now }
+  }
+  if (policy.checks.length) {
+    workflow.checkPlans.checks = { planId: 'checks', taskKey: task.taskKey, revisionId: 'revision-1', stamp: { ...stamp }, policyDigest, digest: hash(policy.checks), checks: policy.checks.map(check => ({ ...check, required: true, timeoutMs: 30_000 })), createdAt: now }
+    for (const check of policy.checks) workflow.checkAttempts['attempt-' + check.id] = { attemptId: 'attempt-' + check.id, taskKey: task.taskKey, planId: 'checks', revisionId: 'revision-1', stamp: { ...stamp }, checkId: check.id, head, state: 'passed', exitCode: 0, outputDigest: hash('passed'), startedAt: now, completedAt: now }
+  }
+  Object.assign(workflow, input.workflow)
+  const facts: WorkflowFacts = { workflow, configRevision: 0, ...input.facts }
+  const snapshot: ProjectSnapshot = { tip: base, repository: task.target, project: { schemaVersion: 1, projectId: 'project', configRevision: facts.configRevision, revision: 1, writerId: 'writer', writerProtocol: 1, createdAt: now }, config: { schemaVersion: 1, minimumWriterProtocol: 1, backend: { type: 'local' }, repository: { targetBranch: 'main' }, workflow: policy }, localTasks: { '1': task }, localPullRequests: {}, workflows: { 'task-1': workflow }, operations: {}, requests: {}, events: {} }
+  const lead: ActorContext = { principalId: 'lead', role: 'coordinator', assignmentId: null, scopes: ['*'], evidenceLevel: 'operator-attested', sessionRef: session('lead') }
+  const implementer: ActorContext = { principalId: 'implementer', role: 'implement', assignmentId: 'implement', scopes: ['task:1'], evidenceLevel: 'assignment-scoped', sessionRef: session('implement') }
+  const reviewerId = policy.reviewers[0]!.id
+  const reviewer: ActorContext = { principalId: 'reviewer-' + reviewerId, role: 'review', assignmentId: 'review-' + reviewerId, scopes: ['task:1'], evidenceLevel: 'assignment-scoped', sessionRef: session('review-' + reviewerId) }
+  const withStaleApproval = structuredClone(facts)
+  for (const review of Object.values(withStaleApproval.workflow.reviews)) { review.revisionId = 'old'; review.stamp = { ...stamp, revisionId: 'old', head: 'c'.repeat(40) } }
+  const withMissingCheck = structuredClone(facts); withMissingCheck.workflow.checkAttempts = {}
+  const withNativeCloseOnly = structuredClone(withStaleApproval); withNativeCloseOnly.nativeState = 'closed'
+  return { task, policy, facts, snapshot, lead, implementer, reviewer, withStaleApproval, withMissingCheck, withAllEvidence: structuredClone(facts), withNativeCloseOnly }
 }

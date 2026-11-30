@@ -226,6 +226,8 @@ export type LocalPullRequest = z.infer<typeof localPullRequestSchema>
 
 export const designSnapshotSchema = z.strictObject({
   designId: idSchema,
+  stamp: versionStampSchema.optional(),
+  policyDigest: contentHashSchema.optional(),
   taskKey: taskKeySchema,
   revisionId: idSchema,
   designHash: contentHashSchema,
@@ -251,6 +253,7 @@ export type Decision = z.infer<typeof decisionSchema>
 
 export const decisionRequestSchema = z.strictObject({
   requestId: idSchema,
+  stamp: versionStampSchema.optional(),
   taskKey: taskKeySchema,
   kind: decisionKindSchema,
   revisionId: idSchema.nullable(),
@@ -277,6 +280,9 @@ export type AssignmentState = z.infer<typeof assignmentStateSchema>
 
 export const assignmentSchema = z.strictObject({
   assignmentId: idSchema,
+  principalId: idSchema.optional(),
+  reviewerId: idSchema.nullable().optional(),
+  stamp: versionStampSchema.optional(),
   taskKey: taskKeySchema,
   role: roleSchema,
   state: assignmentStateSchema,
@@ -296,6 +302,9 @@ export type FixDeclaration = z.infer<typeof fixDeclarationSchema>
 
 export const deliveryRevisionSchema = z.strictObject({
   revisionId: idSchema,
+  assignmentId: idSchema.optional(),
+  stamp: versionStampSchema.optional(),
+  policyDigest: contentHashSchema.optional(),
   taskKey: taskKeySchema,
   branch: branchNameSchema,
   head: oidSchema,
@@ -316,6 +325,8 @@ export type ReviewVerdict = z.infer<typeof reviewVerdictSchema>
 
 export const reviewSchema = z.strictObject({
   reviewId: idSchema,
+  stamp: versionStampSchema.optional(),
+  policyDigest: contentHashSchema.optional(),
   taskKey: taskKeySchema,
   revisionId: idSchema,
   assignmentId: idSchema,
@@ -342,6 +353,7 @@ export const findingSchema = z.strictObject({
   evidence: z.string().min(1).nullable(),
   status: findingStatusSchema,
   repairIntent: z.string().min(1).nullable(),
+  fixedInRevisionId: idSchema.optional(),
   createdAt: timestampSchema,
   updatedAt: timestampSchema,
 })
@@ -358,6 +370,8 @@ export type CheckDefinition = z.infer<typeof checkDefinitionSchema>
 
 export const checkPlanSchema = z.strictObject({
   planId: idSchema,
+  stamp: versionStampSchema.optional(),
+  policyDigest: contentHashSchema.optional(),
   taskKey: taskKeySchema,
   revisionId: idSchema,
   digest: contentHashSchema,
@@ -371,6 +385,7 @@ export type CheckAttemptState = z.infer<typeof checkAttemptStateSchema>
 
 export const checkAttemptSchema = z.strictObject({
   attemptId: idSchema,
+  stamp: versionStampSchema.optional(),
   taskKey: taskKeySchema,
   planId: idSchema,
   revisionId: idSchema,
@@ -401,6 +416,8 @@ export type AcceptancePlan = z.infer<typeof acceptancePlanSchema>
 
 export const acceptanceRunSchema = z.strictObject({
   runId: idSchema,
+  stamp: versionStampSchema.optional(),
+  policyDigest: contentHashSchema.optional(),
   taskKey: taskKeySchema,
   planId: idSchema,
   revisionId: idSchema,

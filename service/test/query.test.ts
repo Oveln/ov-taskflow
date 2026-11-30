@@ -1,0 +1,151 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import type { TestContext } from 'node:test'
+import type { Command, CommandEnvelope } from '../src/contracts/commands.ts'
+import { commandResultSchema } from '../src/contracts/commands.ts'
+import { createApplication } from '../src/application/service.ts'
+import { GitProjectStore, initializeProject } from '../src/infrastructure/git/store.ts'
+import { locateRepository } from '../src/infrastructure/git/repository.ts'
+import { actor, config, createEnvelope } from './local-fixture.ts'
+import { repoFixture, scenario, unwrap } from './helpers.ts'
+
+async function setup(t: TestContext) {
+  const repo = await repoFixture(t), identity = await locateRepository(repo.root)
+  await initializeProject(identity, config, actor)
+  const store = await GitProjectStore.open(identity)
+  let id = 0
+  const now = '2026-11-30T06:00:00Z'
+  const app = createApplication({ store, clock: { now: () => now }, ids: { next: prefix => prefix + '-' + ++id }, backends: { get: () => { throw new Error('external backend must not execute') } }, workspace: null, executor: null })
+  async function call(command: Command, requestId = 'request-' + ++id) {
+    const snapshot = await store.read()
+    const envelope: CommandEnvelope = { schemaVersion: 1, requestId, expectedVersion: command.kind === 'task.create' || command.kind === 'task.adopt' ? null : snapshot.workflows['task-1']!.stamp, command }
+    return app.execute(envelope, actor)
+  }
+  return { repo, store, app, call, now }
+}
+
+test('application_injects_clock_ids_and_commits_task_and_workflow_stamp_together', async t => {
+  const f = await setup(t)
+  const created = unwrap<{ taskId: number }>(await f.app.execute(createEnvelope(), actor))
+  assert.equal(created.taskId, 1)
+  const before = await f.store.read(), workflow = before.workflows['task-1']!
+  assert.equal(before.localTasks['1']!.createdAt, f.now)
+  assert.equal(workflow.updatedAt, f.now)
+  assert.match(workflow.revisionId, /^workflow-\d+$/)
+  assert.ok(Object.keys(before.events).every(id => /^event-\d+$/.test(id)))
+  const result = await f.call({ kind: 'task.update', taskId: 1, title: null, body: 'changed requirements', acceptance: null, target: null, policy: null })
+  assert.equal(result.ok, true)
+  const after = await f.store.read()
+  assert.equal(after.localTasks['1']!.taskVersion, 2)
+  assert.equal(after.workflows['task-1']!.stamp.taskVersion, 2)
+  assert.equal(after.workflows['task-1']!.stamp.requirementsVersion, 2)
+  assert.equal(after.localTasks['1']!.updatedAt, f.now)
+  assert.equal(after.workflows['task-1']!.updatedAt, f.now)
+  assert.equal(f.repo.git(['rev-list', '--count', before.tip + '..' + after.tip]), '1')
+  assert.equal(f.repo.git(['show', after.tip + ':tasks/1.json']).includes('changed requirements'), true)
+  assert.equal(JSON.parse(f.repo.git(['show', after.tip + ':workflow/task-1/state.json'])).stamp.taskVersion, 2)
+})
+
+test('feedback_preserves_raw_whitespace_and_source_message_is_idempotent', async t => {
+  const f = await setup(t)
+  await f.app.execute(createEnvelope(), actor)
+  const original = await f.store.read()
+  const command = { kind: 'feedback' as const, taskId: 1, sourceRef: '__proto__', rawText: ' \n  exact feedback\t ', targetRole: 'implement' as const }
+  assert.equal((await f.call(command)).ok, true)
+  const before = await f.store.read()
+  assert.equal(Object.values(before.workflows['task-1']!.feedback)[0]?.rawText, command.rawText)
+  assert.equal((await f.call(command)).ok, true)
+  const retry = await f.app.execute({ schemaVersion: 1, requestId: 'same-message-new-request', expectedVersion: original.workflows['task-1']!.stamp, command }, actor)
+  assert.equal(retry.ok, true)
+  assert.equal((await f.store.read()).tip, before.tip)
+  const mismatch = await f.call({ ...command, rawText: 'different message' })
+  assert.equal(mismatch.ok, false)
+  if (!mismatch.ok) assert.equal(mismatch.error.code, 'request_digest_mismatch')
+  const blank = await f.call({ ...command, sourceRef: 'other', rawText: ' \n ' })
+  assert.equal(blank.ok, false)
+  if (!blank.ok) assert.equal(blank.error.code, 'invalid_request')
+  assert.equal((await f.store.read()).tip, before.tip)
+})
+
+test('query_pagination_is_bounded_and_does_not_write_tip', async t => {
+  const f = await setup(t)
+  await f.app.execute(createEnvelope(), actor)
+  await f.call({ kind: 'feedback', taskId: 1, sourceRef: 'message-1', rawText: 'one', targetRole: 'implement' })
+  await f.call({ kind: 'feedback', taskId: 1, sourceRef: 'message-2', rawText: 'two', targetRole: 'implement' })
+  const before = await f.store.read()
+  let cursor: string | null = null
+  const ids: string[] = []
+  do {
+    const result = await f.app.query({ kind: 'events', taskId: 1, cursor, limit: 1 }, actor)
+    const data: { items: { eventId: string }[]; cursor: string | null; omittedCount: number } = unwrap(result)
+    assert.equal(data.items.length, 1)
+    ids.push(data.items[0]!.eventId); cursor = data.cursor
+    assert.equal(data.omittedCount, 3 - ids.length)
+  } while (cursor !== null)
+  assert.equal(new Set(ids).size, 3)
+  const artifacts = unwrap<{ items: unknown[]; omittedCount: number }>(await f.app.query({ kind: 'artifacts', taskId: 1, cursor: null, limit: 1 }, actor))
+  assert.deepEqual(artifacts.items, [])
+  const invalid = await f.app.query({ kind: 'events', taskId: 1, cursor: 'constructor', limit: 1 }, actor)
+  assert.equal(invalid.ok, false)
+  if (!invalid.ok) assert.equal(invalid.error.code, 'invalid_request')
+  assert.equal((await f.store.read()).tip, before.tip)
+})
+
+test('expected_business_rejections_are_results_and_unsupported_commands_name_capability', async t => {
+  const f = await setup(t)
+  await f.app.execute(createEnvelope('__proto__'), actor)
+  const before = await f.store.read()
+  const unsupported = await f.call({ kind: 'check.run', taskId: 1, revisionId: 'r', planId: 'p', checkId: null, attemptId: null })
+  assert.equal(unsupported.ok, false)
+  if (!unsupported.ok) { assert.equal(unsupported.error.code, 'capability_missing'); assert.match(unsupported.error.message, /check.run/) }
+  const denied = await f.app.execute(createEnvelope('denied'), { ...actor, role: 'review' })
+  assert.equal(denied.ok, false)
+  if (!denied.ok) assert.equal(denied.error.code, 'authorization_required')
+  const command: CommandEnvelope = { schemaVersion: 1, requestId: 'stale', expectedVersion: { ...before.workflows['task-1']!.stamp, feedbackVersion: 99 }, command: { kind: 'feedback', taskId: 1, sourceRef: 'm', rawText: 'feedback', targetRole: 'implement' } }
+  const stale = await f.app.execute(command, actor)
+  assert.equal(stale.ok, false)
+  if (!stale.ok) assert.equal(stale.error.code, 'stale_version')
+  const unknown = await f.app.execute({ ...command, command: { kind: 'set.status', taskId: 1, status: 'ready' } } as unknown as CommandEnvelope, actor)
+  assert.equal(unknown.ok, false)
+  if (!unknown.ok) assert.equal(unknown.error.code, 'capability_missing')
+  for (const result of [unsupported, denied, stale, unknown]) assert.ok(commandResultSchema.safeParse(result).success)
+  assert.equal((await f.store.read()).tip, before.tip)
+})
+
+test('a4_advance_stub_preserves_derived_phase_and_cannot_execute', async () => {
+  const f = scenario()
+  const app = createApplication({ store: { read: async () => structuredClone(f.snapshot), transact: async () => { throw new Error('advance must not transact') } }, clock: { now: () => f.task.createdAt }, ids: { next: prefix => prefix }, backends: { get: () => { throw new Error('advance must not execute') } }, workspace: null, executor: null })
+  const status = await app.query({ kind: 'status', taskId: 1, cursor: null, limit: 1 }, f.lead)
+  assert.equal(status.ok && status.projection.workflowPhase, 'ready')
+  const progress = await app.advance(1, f.lead)
+  assert.ok(progress.blockers.some(blocker => blocker.code === 'capability_missing'))
+  assert.equal(progress.waitingFor, 'external')
+  assert.deepEqual(progress.nextActions, [])
+  assert.equal(progress.workflowPhase, status.ok && status.projection.workflowPhase)
+  assert.notEqual(progress.workflowPhase, 'merge_pending')
+  assert.notEqual(progress.workflowPhase, 'delivered')
+  const after = await app.query({ kind: 'status', taskId: 1, cursor: null, limit: 1 }, f.lead)
+  assert.deepEqual(after, status)
+})
+
+test('oversized_application_input_returns_invalid_request_without_publishing', async t => {
+  const f = await setup(t), before = await f.store.read(), envelope = createEnvelope('oversized-app')
+  if (envelope.command.kind !== 'task.create') throw new Error('fixture')
+  envelope.command.body = 'x'.repeat(2 * 1024 * 1024)
+  const result = await f.app.execute(envelope, actor)
+  assert.equal(result.ok, false)
+  if (!result.ok) assert.equal(result.error.code, 'invalid_request')
+  assert.equal((await f.store.read()).tip, before.tip)
+})
+
+test('request_replay_is_stable_and_infrastructure_errors_still_throw', async t => {
+  const f = await setup(t), envelope = createEnvelope('__proto__')
+  const first = await f.app.execute(envelope, actor), before = await f.store.read()
+  assert.deepEqual(await f.app.execute(envelope, actor), first)
+  assert.equal((await f.store.read()).tip, before.tip)
+  const different = await f.app.execute(createEnvelope('__proto__', 'different'), actor)
+  assert.equal(different.ok, false)
+  if (!different.ok) assert.equal(different.error.code, 'request_digest_mismatch')
+  const broken = createApplication({ store: { read: async () => { throw new Error('disk unavailable') }, transact: f.store.transact.bind(f.store) }, clock: { now: () => f.now }, ids: { next: prefix => prefix }, backends: { get: () => { throw new Error('unused') } }, workspace: null, executor: null })
+  await assert.rejects(broken.execute(createEnvelope(), actor), /disk unavailable/)
+})

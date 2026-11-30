@@ -4,18 +4,41 @@ import { actorContextSchema, oidSchema } from '../contracts/model.ts'
 import type { Query, QueryResult, ResultProjection } from '../contracts/commands.ts'
 import { querySchema } from '../contracts/commands.ts'
 import { git, runGit } from '../infrastructure/git/runner.ts'
+import { boundAssignment, BusinessError, compareTime, own } from '../domain/review.ts'
+import { currentStamp, deriveWorkflow } from '../domain/workflow.ts'
+import type { JsonValue } from '../contracts/model.ts'
 
 export function projectQuery(snapshot: ProjectSnapshot, input: Query, actorInput: ActorContext): QueryResult {
-  const query = querySchema.parse(input), actor = actorContextSchema.parse(actorInput)
-  if (!actor.scopes.includes('*') && !actor.scopes.includes('project:' + snapshot.project.projectId) && !actor.scopes.includes('task:' + query.taskId)) return { ok: false, error: { code: 'authorization_required', message: 'query requires project or task scope', detail: null }, projection: null }
-  const task = snapshot.localTasks[String(query.taskId)]
-  if (!task) return { ok: false, error: { code: 'not_found', message: 'task not found', detail: null }, projection: null }
-  const workflow = snapshot.workflows[task.taskKey]
-  if (!workflow) return { ok: false, error: { code: 'invalid_config', message: 'task workflow missing', detail: null }, projection: null }
-  const needsDecision = Object.values(workflow.decisionRequests).filter(request => request.state === 'pending').slice(0, 100).map(request => ({ requestId: request.requestId, kind: request.kind, reason: 'pending ' + request.kind + ' decision' }))
-  const projection: ResultProjection = { projectId: snapshot.project.projectId, taskId: task.taskId, taskVersion: task.taskVersion, configRevision: snapshot.project.configRevision, nativeState: task.nativeState, workflowPhase: workflow.phase, freshness: { source: 'local', fetchedAt: task.updatedAt, stale: false }, waitingFor: workflow.waitingFor, blockers: workflow.blockers.slice(0, 100), needsDecision, nextActions: [] }
-  if (query.kind !== 'status') return { ok: false, error: { code: 'capability_missing', message: 'this query requires a later workflow stage', detail: null }, projection }
-  return { ok: true, data: { taskId: task.taskId, taskKey: task.taskKey, title: task.title.slice(0, 4096), body: task.body.slice(0, 4096), omittedCount: Math.max(0, task.title.length - 4096) + Math.max(0, task.body.length - 4096), target: task.target }, projection }
+  const parsed = querySchema.safeParse(input), actorParsed = actorContextSchema.safeParse(actorInput)
+  const failure = (code: 'invalid_request' | 'authorization_required' | 'not_found' | 'capability_missing', message: string): QueryResult => ({ ok: false, error: { code, message, detail: null }, projection: null })
+  if (!parsed.success) return failure('invalid_request', 'invalid query')
+  if (!actorParsed.success) return failure('authorization_required', 'unsupported actor context')
+  const query = parsed.data, actor = actorParsed.data
+  if (!actor.scopes.includes('*') && !actor.scopes.includes('project:' + snapshot.project.projectId) && !actor.scopes.includes('task:' + query.taskId)) return failure('authorization_required', 'query requires project or task scope')
+  const task = own(snapshot.localTasks, String(query.taskId))
+  if (!task) return failure('not_found', 'task not found')
+  const workflow = own(snapshot.workflows, task.taskKey)
+  if (!workflow) throw new Error('corrupt_metadata: task workflow missing')
+  const facts = { workflow, configRevision: snapshot.project.configRevision, acceptanceStarted: task.acceptancePlanId !== null, nativeMerged: Object.values(snapshot.localPullRequests).some(pr => pr.taskKey === task.taskKey && pr.state === 'merged'), nativePullRequestState: Object.values(snapshot.localPullRequests).find(pr => pr.taskKey === task.taskKey)?.state }
+  const derived = deriveWorkflow(task, facts, snapshot.config.workflow)
+  const projection: ResultProjection = { projectId: snapshot.project.projectId, taskId: task.taskId, taskVersion: task.taskVersion, configRevision: snapshot.project.configRevision, nativeState: task.nativeState, workflowPhase: derived.phase, freshness: { source: 'local', fetchedAt: task.updatedAt, stale: false }, waitingFor: derived.waitingFor, blockers: derived.blockers.slice(0, 100), needsDecision: derived.needsDecision, nextActions: derived.actions.slice(0, 100).map(action => ({ actionId: action.actionId, kind: action.kind, label: null })) }
+  if (query.kind === 'status') return { ok: true, data: { taskId: task.taskId, taskKey: task.taskKey, title: task.title.slice(0, 4096), body: task.body.slice(0, 4096), omittedCount: Math.max(0, task.title.length - 4096) + Math.max(0, task.body.length - 4096), target: task.target, compliance: derived.compliance }, projection }
+  if (query.kind === 'context') {
+    try {
+      if (actor.assignmentId !== query.assignmentId) return failure('authorization_required', 'context requires the bound assignment')
+      const assignment = boundAssignment(workflow, actor, actor.role, currentStamp(task, facts))
+      return { ok: true, data: { taskId: task.taskId, title: task.title.slice(0, 4096), body: task.body.slice(0, 16384), assignment, stamp: currentStamp(task, facts) } as JsonValue, projection }
+    } catch (error) { if (error instanceof BusinessError) return failure('authorization_required', error.message); throw error }
+  }
+  if (query.kind === 'events' || query.kind === 'artifacts') {
+    const offset = query.cursor === null ? 0 : Number(query.cursor)
+    if (!Number.isSafeInteger(offset) || offset < 0 || query.cursor !== null && !/^(0|[1-9][0-9]*)$/.test(query.cursor)) return failure('invalid_request', 'invalid pagination cursor')
+    const items = query.kind === 'events' ? Object.values(snapshot.events).filter(event => event.taskKey === task.taskKey).sort((a, b) => compareTime(a.at, b.at) || a.eventId.localeCompare(b.eventId)) : Object.values(workflow.artifacts).sort((a, b) => a.artifactId.localeCompare(b.artifactId))
+    const bounded = items.slice(offset, offset + query.limit).map(item => { const raw = JSON.stringify(item); return raw.length <= 16384 ? item : { truncated: true, preview: raw.slice(0, 16384), omittedCount: raw.length - 16384 } })
+    const consumed = offset + bounded.length
+    return { ok: true, data: { items: bounded, cursor: consumed < items.length ? String(consumed) : null, omittedCount: Math.max(0, items.length - consumed) } as JsonValue, projection }
+  }
+  return { ok: false, error: { code: 'capability_missing', message: query.kind + ' requires a later verified workspace stage', detail: null }, projection }
 }
 
 export interface DiffOptions { limit: number; cursor?: string | null; path?: string; maxBytes?: number }
