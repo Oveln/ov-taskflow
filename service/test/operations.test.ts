@@ -206,6 +206,24 @@ test('title_only_task_update_keeps_confirmed_receipt', async t => {
   assert.deepEqual((await f.journal.get(op.operationId)).receipt, receipt)
 })
 
+test('body_change_after_effect_only_enters_history', async t => {
+  const f = await journalFixture(t), [op] = await f.journal.prepare(f.envelope, f.transition)
+  assert.ok(op)
+  const receipt = await f.journal.runOperation(op.operationId, {
+    execute: async () => {
+      const snapshot = await f.store.read(), task = snapshot.localTasks['1']!, workflow = snapshot.workflows[task.taskKey]!
+      unwrap(await f.app.execute({ schemaVersion: 1, requestId: 'body-change-update', expectedVersion: workflow.stamp, command: { kind: 'task.update', taskId: 1, title: null, body: '语义正文已改', acceptance: null, policy: null, target: null } }, actor))
+      return outcome('confirmed', 'effect happened before semantic body update')
+    },
+    inspect: async () => outcome('uncertain'),
+  })
+  assert.equal(receipt.status, 'uncertain')
+  const stored = await f.journal.get(op.operationId)
+  assert.equal(stored.state, 'uncertain')
+  assert.equal(stored.receipt, null)
+  assert.equal(stored.history?.at(-1)?.stale, true)
+})
+
 test('pending_uncertain_and_failed_outcomes_preserve_keys_and_never_resend', async t => {
   const f = await journalFixture(t), [op] = await f.journal.prepare(f.envelope, f.transition)
   assert.ok(op)

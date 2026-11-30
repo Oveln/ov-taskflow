@@ -1,8 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { existsSync, rmSync } from 'node:fs'
+import { join } from 'node:path'
 
 import { main, runDoctor } from '../src/cli/main.ts'
 import type { CliIO, ToolchainProbe } from '../src/cli/main.ts'
+import { repoFixture } from './helpers.ts'
 
 function recorder(): { io: CliIO; out: string[]; err: string[] } {
   const out: string[] = []
@@ -31,6 +34,53 @@ test('migration_is_explicitly_unsupported', async () => {
     assert.doesNotMatch(output, /"status"\s*:\s*"migrated"/)
     assert.doesNotMatch(output, /taskflow-ledger.*(converted|migrated)/i)
   }
+})
+
+test('transfer_and_recover_cli_round_trip', async t => {
+  const f = await repoFixture(t, { name: 'cli-handover' })
+  const manifestPath = join(f.root, 'handover-manifest.json')
+
+  const init = recorder()
+  assert.equal(await main(['init', '--backend', 'local', '--repo', f.root], init.io), 0)
+  const create = recorder()
+  assert.equal(await main(['task', 'create', '--title', 'CLI handover', '--repo', f.root], create.io), 0)
+  assert.equal(JSON.parse(create.out.at(-1)!).ok, true)
+
+  const exported = recorder()
+  assert.equal(await main(['transfer', '--export', '--out', manifestPath, '--repo', f.root], exported.io), 0)
+  const manifest = JSON.parse(exported.out.at(-1)!)
+  assert.equal(manifest.finalTip, f.git(['rev-parse', 'refs/heads/ov-taskflow']))
+  assert.equal(existsSync(manifestPath), true)
+
+  const before = recorder()
+  assert.equal(await main(['recover', '--repo', f.root], before.io), 0)
+  assert.equal(JSON.parse(before.out.at(-1)!).status, 'ready')
+
+  const accepted = recorder()
+  assert.equal(await main(['transfer', '--accept', manifestPath, '--repo', f.root], accepted.io), 0)
+  assert.equal(JSON.parse(accepted.out.at(-1)!).status, 'accepted')
+
+  const after = recorder()
+  assert.equal(await main(['recover', '--repo', f.root], after.io), 0)
+  assert.equal(JSON.parse(after.out.at(-1)!).status, 'ready')
+})
+
+test('transfer_rejects_missing_option_value', async t => {
+  const f = await repoFixture(t, { name: 'cli-option' })
+  assert.equal(await main(['init', '--backend', 'local', '--repo', f.root], recorder().io), 0)
+  const before = f.git(['rev-parse', 'refs/heads/ov-taskflow'])
+  rmSync(join(process.cwd(), '--repo'), { force: true })
+
+  for (const argv of [
+    ['transfer', '--export', '--out', '--repo', f.root],
+    ['transfer', '--accept', '--repo', f.root],
+  ]) {
+    const r = recorder()
+    assert.equal(await main(argv, r.io), 1)
+    assert.match(r.err.join('\n'), /invalid_request|requires a value/)
+  }
+  assert.equal(existsSync(join(process.cwd(), '--repo')), false)
+  assert.equal(f.git(['rev-parse', 'refs/heads/ov-taskflow']), before)
 })
 
 test('accepts_supported_toolchain_in_doctor', async () => {

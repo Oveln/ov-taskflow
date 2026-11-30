@@ -16,7 +16,7 @@ export const SUBJECT_PREFIX = 'ov-taskflow service v1 '
 const digest = (value: string): string => createHash('sha256').update(value).digest('hex')
 const localDirectory = (repo: RepositoryIdentity): string => join(repo.commonDir, 'ov-taskflow')
 
-async function localWriter(repo: RepositoryIdentity): Promise<string | null> {
+export async function readLocalWriter(repo: RepositoryIdentity): Promise<string | null> {
   try { return localIdentitySchema.parse(JSON.parse(await readFile(join(localDirectory(repo), 'owner.json'), 'utf8'))).writerId }
   catch (error) { if (isCode(error, 'ENOENT')) return null; throw new Error('invalid_local_writer_identity', { cause: error }) }
 }
@@ -61,7 +61,7 @@ export function metadataBranchCheckedOut(output: string): boolean {
   if (records === 0) invalid()
   return occupied
 }
-async function assertWritableWorktrees(repo: RepositoryIdentity): Promise<void> {
+export async function assertWritableWorktrees(repo: RepositoryIdentity): Promise<void> {
   const result = await git(repo.worktree, ['worktree', 'list', '--porcelain'])
   if (metadataBranchCheckedOut(result)) throw new Error('metadata_branch_checked_out: release the metadata branch before mutation')
 }
@@ -178,7 +178,7 @@ export class GitProjectStore implements StorePort {
     return withLock(this.repository, async () => {
       await assertWritableWorktrees(this.repository)
       const before = await this.read()
-      const writerId = await localWriter(this.repository)
+      const writerId = await readLocalWriter(this.repository)
       if (writerId === null || before.project.writerId !== writerId) throw new Error('authorization_required: this clone is read-only until explicit writer handoff')
       if (before.tip !== expectedTip) throw new Error('stale_version: metadata tip moved; re-read and revalidate')
       const draft = structuredClone(before)
@@ -207,7 +207,7 @@ export async function initializeProject(repo: RepositoryIdentity, configuration:
     await assertWritableWorktrees(repo)
     if (await refTip(repo) !== null) {
       const snapshot = await (await GitProjectStore.open(repo)).read()
-      if (snapshot.project.writerId !== await localWriter(repo)) throw new Error('authorization_required: writer handoff required')
+      if (snapshot.project.writerId !== await readLocalWriter(repo)) throw new Error('authorization_required: writer handoff required')
       if (JSON.stringify(snapshot.config) !== JSON.stringify(config)) throw new Error('invalid_config: already initialized with different configuration')
       return { tip: snapshot.tip, project: snapshot.project, initialized: false }
     }
@@ -215,7 +215,7 @@ export async function initializeProject(repo: RepositoryIdentity, configuration:
     const target = await runGit(repo.worktree, ['rev-parse', '--verify', 'refs/heads/' + config.repository.targetBranch + '^{commit}'])
     if (target.status !== 0) throw new Error('invalid_config: target branch must identify an existing commit')
     const base = oidSchema.parse(target.stdout.toString('utf8').trim())
-    let writerId = await localWriter(repo)
+    let writerId = await readLocalWriter(repo)
     if (writerId === null) {
       writerId = randomUUID()
       const file = await open(join(localDirectory(repo), 'owner.json'), 'wx', 0o600)

@@ -117,7 +117,10 @@ export function defaultToolchainProbe(): ToolchainProbe {
 
 function optionValue(values: string[], name: string): string | undefined {
   const index = values.indexOf(name)
-  return index >= 0 ? values[index + 1] : undefined
+  if (index < 0) return undefined
+  const value = values[index + 1]
+  if (value === undefined || value.startsWith('--')) throw new Error('invalid_request: option ' + name + ' requires a value')
+  return value
 }
 
 async function migrationCommand(argv: string[], io: CliIO): Promise<number> {

@@ -24,7 +24,12 @@ export function operationIsCurrent(snapshot: ProjectSnapshot, op: Operation): bo
   return !!task && !!workflow && sameStamp(op.stamp, currentStamp(task, factsFromSnapshot(snapshot, task, workflow))) && !workflow.paused && !workflow.blockers.some(blocker => ['stopped', 'conflict'].includes(blocker.code)) && task.nativeState === 'open' && task.target.targetRef === snapshot.repository.targetRef && task.target.baseOid === snapshot.repository.baseOid && !Object.values(snapshot.localPullRequests).some(pr => pr.taskKey === task.taskKey && pr.state !== 'open')
 }
 function jsonObject(value: JsonValue | undefined): { [key: string]: JsonValue } | undefined { return value !== null && typeof value === 'object' && !Array.isArray(value) ? value : undefined }
-/** Receipt evidence binds semantic inputs, independently of pause/closure and display counters. */
+/**
+ * Receipt evidence binds semantic inputs, independently of pause/closure and display counters.
+ * The taskVersion exclusion is the inherited A4 semantic-stamp rule: taskVersion is the
+ * display-only title counter and is not evidence staleness by itself. This is not a new exemption;
+ * body, acceptancePlanId and every other stamp input below still bind the receipt.
+ */
 function evidenceInputsAreCurrent(snapshot: ProjectSnapshot, op: Operation): boolean {
   const task = operationTask(snapshot, op), workflow = task && own(snapshot.workflows, task.taskKey)
   const current = task && workflow ? currentStamp(task, factsFromSnapshot(snapshot, task, workflow)) : null
