@@ -11,7 +11,7 @@ import { runCheck } from '../lib/checks.js'
 // domain (Taskflow), the runtime (TaskflowRuntime) and the check executor (runCheck) against a
 // disposable temporary Git repository and a controlled fake child backend. It never touches the
 // real ov-taskflow checkout, any real DSH profile, or installed software.
-const NODE = 'C:/Users/Oveln/.dsh/dsh-runtimes/dsh-primary-runtime/dependencies/node/bin/node.exe'
+const NODE = process.execPath
 const CLI = fileURLToPath(new URL('../scripts/taskflow.mjs', import.meta.url))
 
 const settings = {

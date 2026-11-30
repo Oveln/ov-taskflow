@@ -1,0 +1,34 @@
+{
+  "name": "ov-taskflow-service",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Cross-platform Taskflow service: local coordination ledger, version-bound gates, MCP and read-only web",
+  "type": "module",
+  "bin": {
+    "ov-taskflow": "./dist/src/cli/main.js"
+  },
+  "engines": {
+    "node": "^24.0.0 || ^26.0.0"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node scripts/test.mjs",
+    "typecheck": "tsc -p tsconfig.json",
+    "build": "node scripts/build.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/node": "2.1.2",
+    "@modelcontextprotocol/server": "2.4.0",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/client": "2.4.0",
+    "@playwright/test": "1.65.1",
+    "@types/node": "24.10.0",
+    "esbuild": "0.28.2",
+    "typescript": "7.0.2"
+  }
+}

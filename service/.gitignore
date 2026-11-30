@@ -1,0 +1,5 @@
+# service-local dependencies and build output
+node_modules/
+dist/
+*.tsbuildinfo
+.pnpm-store/
