@@ -37,6 +37,8 @@ export class WorkspaceManager implements WorkspacePort {
     const path = this.paths(record.action.payload.workspaceId).record
     if (initial) { const handle = await open(path, 'wx', 0o600); try { await handle.writeFile(JSON.stringify(record)) } finally { await handle.close() }; return }
     const temporary = path + '.next'
+    // The per-workspace lock owns this exact temporary file, including an interrupted save.
+    await rm(temporary, { force: true })
     const handle = await open(temporary, 'wx', 0o600)
     try { await handle.writeFile(JSON.stringify(record)) } finally { await handle.close() }
     await rename(temporary, path)
@@ -74,7 +76,7 @@ export class WorkspaceManager implements WorkspacePort {
   private owner(record: Registration): string { return JSON.stringify({ workspaceId: record.action.payload.workspaceId, taskKey: record.action.payload.taskKey, taskId: record.action.payload.taskId, role: record.action.payload.role, projectId: record.projectId, writerId: record.writerId, nonce: record.nonce }) }
   private branch(record: Registration): string | null { return record.action.payload.role === 'implement' ? 'ov-taskflow-tasks/' + record.action.payload.taskKey : null }
   private fixedHead(action: WorkspaceAction): string { return (action.payload.role === 'design' || action.payload.role === 'implement' ? action.stamp.baseOid : action.stamp.head)! }
-  private async inspect(record: Registration, stamp: VersionStamp, recoverOwner = false): Promise<VerifiedWorkspace> {
+  private async inspect(record: Registration, stamp: VersionStamp): Promise<VerifiedWorkspace> {
     const action = record.action, id = action.payload.workspaceId
     const currentAction = { ...action, stamp }
     const owner = await this.validate(currentAction, false)
@@ -87,13 +89,10 @@ export class WorkspaceManager implements WorkspacePort {
     if (!await exists(join(cwd, '.git'))) reject('workspace_conflict', 'workspace directory is occupied by non-worktree files')
     const identity = await locateRepository(cwd)
     if (!samePath(identity.commonDir, this.deps.repository.commonDir) || !samePath(identity.worktree, cwd) || samePath(identity.gitDir, identity.commonDir)) reject('workspace_conflict', 'workspace Git common-dir or root does not match')
-    const marker = join(identity.gitDir, 'ov-taskflow-owner.json'), token = 'ov-taskflow:' + digest(this.owner(record))
-    let markerText: string | undefined
-    try { markerText = await readFile(marker, 'utf8') } catch (error) { if (!code(error, 'ENOENT')) throw error }
-    if (markerText === undefined && recoverOwner && (await readFile(join(identity.gitDir, 'locked'), 'utf8')).trimEnd() === token) {
-      const handle = await open(marker, 'wx', 0o600); try { await handle.writeFile(this.owner(record)) } finally { await handle.close() }; markerText = this.owner(record)
-    }
-    if (markerText !== this.owner(record)) reject('workspace_conflict', 'workspace ownership marker does not match')
+    const registered = await git(this.deps.repository.worktree, ['-c', 'core.quotePath=false', 'worktree', 'list', '--porcelain'])
+    if (!registered.split(String.fromCharCode(10)).some(line => line.startsWith('worktree ') && samePath(resolve(line.slice(9)), cwd))) reject('workspace_conflict', 'workspace is not registered in this repository')
+    const backlink = await readFile(join(identity.gitDir, 'gitdir'), 'utf8')
+    if (!samePath(resolve(backlink.trim()), join(cwd, '.git'))) reject('workspace_conflict', 'workspace Git registration points to another directory')
     const symbolic = await runGit(cwd, ['symbolic-ref', '--quiet', '--short', 'HEAD'])
     if (symbolic.status !== 0 && symbolic.status !== 1) throw new Error('workspace_symbolic_ref_failed')
     const branch = symbolic.status === 0 ? symbolic.stdout.toString('utf8').trim() : null
@@ -104,6 +103,19 @@ export class WorkspaceManager implements WorkspacePort {
     if (ancestor.status === 1) reject('workspace_conflict', 'workspace HEAD does not descend from its frozen base')
     if (ancestor.status !== 0) throw new Error('workspace_ancestry_failed')
     if ((await git(cwd, ['status', '--porcelain=v1', '--untracked-files=all'])).length) reject('workspace_dirty', 'workspace has uncommitted files; preserve them and resolve explicitly')
+    // A persisted local registration is authoritative for both planned and created areas.
+    // Repair its derived marker only after all path, Git, version and cleanliness checks pass.
+    // Git 2.31 supports worktree add --lock, but cannot set a custom lock reason.
+    const marker = join(identity.gitDir, 'ov-taskflow-owner.json'), expectedOwner = this.owner(record)
+    let markerText: string | undefined
+    try { markerText = await readFile(marker, 'utf8') } catch (error) { if (!code(error, 'ENOENT')) throw error }
+    if (markerText !== expectedOwner) {
+      const temporary = marker + '.next'
+      await rm(temporary, { force: true })
+      const handle = await open(temporary, 'wx', 0o600)
+      try { await handle.writeFile(expectedOwner) } finally { await handle.close() }
+      await rename(temporary, marker)
+    }
     return { ...action.payload, cwd, commonDir: identity.commonDir, branch, head, stamp: { ...stamp } }
   }
   async ensure(input: WorkspaceAction): Promise<VerifiedWorkspace> {
@@ -144,12 +156,12 @@ export class WorkspaceManager implements WorkspacePort {
         if (branch !== null && (await runGit(this.deps.repository.worktree, ['show-ref', '--verify', '--quiet', 'refs/heads/' + branch])).status === 0) reject('continuation_unavailable', 'implement branch already exists without its original workspace')
         const frozen = await runGit(this.deps.repository.worktree, ['cat-file', '-e', this.fixedHead(action) + '^{commit}'])
         if (frozen.status !== 0) reject('stale_version', 'frozen workspace commit is unavailable')
-        const args = ['-c', 'core.autocrlf=false', 'worktree', 'add', '--lock', '--reason', 'ov-taskflow:' + digest(this.owner(record))]
+        const args = ['-c', 'core.autocrlf=false', 'worktree', 'add', '--lock']
         if (branch === null) args.push('--detach'); else args.push('-b', branch)
         args.push(cwd, this.fixedHead(action))
         await git(this.deps.repository.worktree, args)
       }
-      const workspace = await this.inspect(record, action.stamp, record.state === 'planned')
+      const workspace = await this.inspect(record, action.stamp)
       record.state = 'created'; record.action = action
       await this.save(record)
       return workspace

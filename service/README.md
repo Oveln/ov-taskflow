@@ -86,6 +86,11 @@ accepted record after the owner identity is written. If the process stops betwee
 `recover` is read-only and reports `ready`, `final_ledger_required`, `needs_reconciliation` or
 `handover_pending`.
 
+Handover currently transports metadata only (`refs/heads/ov-taskflow`). Before the receiver writes,
+also transport the protected code refs under `refs/ov-taskflow/**` and their reachable objects from
+the source repository. A successful metadata handover receipt does not prove those code objects
+are available; missing objects prevent later publication.
+
 Rollback after an external platform effect reports `needs_reconciliation` and never claims that
 effect was undone. Only a ledger with no observed external effect can release local ownership back to
 the frozen `finalTip`.

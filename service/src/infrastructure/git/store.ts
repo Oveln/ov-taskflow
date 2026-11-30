@@ -146,6 +146,7 @@ async function publish(repo: RepositoryIdentity, snapshot: ProjectSnapshot, oldT
         commands.push('verify ' + ref + ' ' + oid)
       }
     }
+    // The trailing empty command supplies the final newline; Git rejects commit without it.
     commands.push('prepare', 'commit', '')
     const result = await runGit(repo.worktree, ['update-ref', '--stdin'], { input: commands.join(String.fromCharCode(10)) })
     if (result.status !== 0) throw new Error('stale_version: metadata ref compare-and-swap failed')

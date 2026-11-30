@@ -16,6 +16,7 @@ test('target_does_not_follow_serve_cwd', async t => {
   const task = await f.task()
   assert.equal(task.target.targetRef, 'refs/heads/main')
   assert.equal(task.target.baseOid, f.repo.base)
+  assert.equal(f.repo.git(['rev-parse', 'refs/ov-taskflow/tasks/' + task.taskKey + '/base']), f.repo.base)
   const area = await f.prepare('design')
   assert.equal(area.head, f.repo.base)
   assert.equal(await git(area.cwd, ['rev-parse', 'HEAD']), f.repo.base)
@@ -103,7 +104,7 @@ test('attach_rejects_out_of_bounds_cwd_and_another_repository', async t => {
   assert.equal((await f.workspace.attach({ action, cwd: area.cwd }, f.lead)).cwd, area.cwd)
 })
 
-test('verify_rejects_dirty_branch_owner_and_stamp_mismatch', async t => {
+test('verify_rejects_dirty_branch_and_stamp_mismatch', async t => {
   const f = await applicationFixture(t, { designRequired: false })
   const area = await f.prepare('implement'), stamp = (await f.workflow()).stamp
   writeFileSync(join(area.cwd, 'uncommitted.txt'), 'keep')
@@ -116,7 +117,7 @@ test('verify_rejects_dirty_branch_owner_and_stamp_mismatch', async t => {
   await assert.rejects(f.workspace.verify(area.workspaceId, { ...stamp, feedbackVersion: 99 }), rejection('stale_version'))
   const identity = await git(area.cwd, ['rev-parse', '--absolute-git-dir'])
   writeFileSync(join(identity, 'ov-taskflow-owner.json'), '{}')
-  await assert.rejects(f.workspace.verify(area.workspaceId, stamp), rejection('workspace_conflict'))
+  assert.equal((await f.workspace.verify(area.workspaceId, stamp)).cwd, area.cwd)
 })
 
 test('design_submit_and_decision_record_use_bound_actor_and_frozen_content', async t => {
@@ -161,6 +162,7 @@ test('delivery_freezes_real_head_and_fixes_atomically_and_old_evidence_is_refuse
   if (!stale.ok) assert.equal(stale.error.code, 'stale_version')
   const oldReview = await f.call('review.submit', { taskId: 1, revisionId: oldId, verdict: 'approve', findings: [], resolutions: [], evidenceLevel: 'assignment-scoped' }, f.actors.review)
   assert.equal(oldReview.ok, false)
+  if (!oldReview.ok) assert.equal(oldReview.error.code, 'authorization_required')
 })
 
 test('spoofed_delivery_head_is_refused_and_dirty_user_files_survive', async t => {
@@ -249,6 +251,88 @@ test('attach_cannot_rebind_another_tasks_owned_directory', async t => {
   })
   await assert.rejects(f.workspace.attach({ action, cwd: area.cwd }, f.lead), rejection('workspace_conflict'))
   assert.equal((await f.workspace.verify(area.workspaceId, (await f.workflow()).stamp)).taskId, 1)
+})
+
+
+for (const state of ['planned', 'created'] as const) for (const damage of ['missing', 'corrupt'] as const) {
+  test(state + '_workspace_recovers_' + damage + '_ownership_marker_without_a_lock_reason', async t => {
+    const f = await applicationFixture(t, { designRequired: false })
+    const action = await f.intent('implement'), area = await f.workspace.ensure(action)
+    const recordPath = join(f.identity.commonDir, 'ov-taskflow', 'workspaces', digest(area.workspaceId) + '.json')
+    const record = JSON.parse(readFileSync(recordPath, 'utf8'))
+    record.state = state
+    writeFileSync(recordPath, JSON.stringify(record))
+    const admin = await git(area.cwd, ['rev-parse', '--absolute-git-dir'])
+    const marker = join(admin, 'ov-taskflow-owner.json'), original = readFileSync(marker, 'utf8')
+    // Git 2.31 --lock creates an empty lock file; --reason is available only since 2.33.
+    writeFileSync(join(admin, 'locked'), '')
+    if (damage === 'missing') rmSync(marker); else writeFileSync(marker, '{broken ownership')
+    const recovered = await new WorkspaceManager(f.deps).ensure(action)
+    assert.equal(recovered.cwd, area.cwd)
+    assert.equal(recovered.branch, area.branch)
+    assert.equal(recovered.head, area.head)
+    assert.equal(readFileSync(marker, 'utf8'), original)
+    assert.equal(JSON.parse(readFileSync(recordPath, 'utf8')).state, 'created')
+    const reopened = new WorkspaceManager(f.deps)
+    assert.equal((await reopened.verify(area.workspaceId, action.stamp)).cwd, area.cwd)
+    assert.equal((await reopened.ensure(action)).cwd, area.cwd)
+  })
+}
+
+test('ownership_repair_waits_for_clean_branch_and_registered_git_facts', async t => {
+  const f = await applicationFixture(t, { designRequired: false })
+  const action = await f.intent('implement'), area = await f.workspace.ensure(action)
+  const admin = await git(area.cwd, ['rev-parse', '--absolute-git-dir']), marker = join(admin, 'ov-taskflow-owner.json')
+  rmSync(marker)
+  writeFileSync(join(admin, 'locked'), '')
+  writeFileSync(join(area.cwd, 'keep.txt'), 'uncommitted')
+  await assert.rejects(f.workspace.ensure(action), rejection('workspace_dirty'))
+  assert.equal(existsSync(marker), false)
+  assert.equal(readFileSync(join(area.cwd, 'keep.txt'), 'utf8'), 'uncommitted')
+  rmSync(join(area.cwd, 'keep.txt'))
+  await git(area.cwd, ['checkout', '--detach'])
+  await assert.rejects(f.workspace.ensure(action), rejection('workspace_conflict'))
+  assert.equal(existsSync(marker), false)
+  await git(area.cwd, ['checkout', area.branch!])
+  const gitdir = join(admin, 'gitdir'), registeredPath = readFileSync(gitdir, 'utf8')
+  writeFileSync(gitdir, join(f.repo.root, '.git'))
+  await assert.rejects(f.workspace.ensure(action), rejection('workspace_conflict'))
+  assert.equal(existsSync(marker), false)
+  writeFileSync(gitdir, registeredPath)
+  assert.equal((await f.workspace.ensure(action)).cwd, area.cwd)
+})
+
+test('workspace_save_removes_an_interrupted_record_temporary', async t => {
+  const f = await applicationFixture(t), action = await f.intent('design')
+  const area = await f.workspace.ensure(action)
+  const recordPath = join(f.identity.commonDir, 'ov-taskflow', 'workspaces', digest(area.workspaceId) + '.json')
+  writeFileSync(recordPath + '.next', 'interrupted partial write')
+  const replay = await new WorkspaceManager(f.deps).ensure(action)
+  assert.equal(replay.cwd, area.cwd)
+  assert.equal(existsSync(recordPath + '.next'), false)
+  assert.equal(JSON.parse(readFileSync(recordPath, 'utf8')).state, 'created')
+  assert.equal((await f.workspace.verify(area.workspaceId, action.stamp)).cwd, area.cwd)
+})
+
+test('dirty_feedback_rebind_is_rejected_without_changing_registration_or_files', async t => {
+  const f = await applicationFixture(t, { designRequired: false }), area = await f.prepare('implement')
+  const recordPath = join(f.identity.commonDir, 'ov-taskflow', 'workspaces', digest(area.workspaceId) + '.json')
+  const original = readFileSync(recordPath, 'utf8')
+  writeFileSync(join(area.cwd, 'mine.txt'), 'preserve this work')
+  unwrap(await f.call('feedback', { taskId: 1, sourceRef: 'dirty-feedback', rawText: 'new instructions', targetRole: 'implement' }))
+  const action = await f.intent('implement', area.workspaceId)
+  await assert.rejects(f.workspace.ensure(action), rejection('workspace_dirty'))
+  assert.equal(readFileSync(recordPath, 'utf8'), original)
+  assert.equal(readFileSync(join(area.cwd, 'mine.txt'), 'utf8'), 'preserve this work')
+  assert.equal(f.repo.git(['symbolic-ref', '--short', 'HEAD']), 'main')
+})
+
+test('task_adopt_remains_an_explicit_capability_missing_result', async t => {
+  const f = await applicationFixture(t), task = await f.task(), before = await f.store.read()
+  const result = await f.call('task.adopt', { nativeRef: task.backendRef, pullRequestRef: null, target: null, acceptance: null, policy: null })
+  assert.equal(result.ok, false)
+  if (!result.ok) assert.equal(result.error.code, 'capability_missing')
+  assert.equal((await f.store.read()).tip, before.tip)
 })
 
 test('workspace_requires_persisted_intent_and_infrastructure_faults_throw', async t => {
