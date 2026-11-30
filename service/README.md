@@ -62,6 +62,7 @@ compiles `src/` with NodeNext (output: `dist/src/...`, entry point `dist/src/cli
 | `src/cli/main.ts` | `main(argv, io)` entry point and `doctor` checks |
 | `test/` | Public test fixtures (`repoFixture`, `unwrap`) and suites |
 
-The lockfile is generated with the package manager available in the implementation environment;
-`pnpm@12.23.0` is the pinned development manager for CI (see the implementation report for the
-sandbox limitation that prevented running it during A1).
+The development package manager is `pnpm@11.28.5`, declared through the `packageManager` field and
+locked by `pnpm-lock.yaml`. A1 installs only the runtime `zod` dependency plus the development
+`typescript` and `@types/node` packages; the MCP SDKs, Playwright and esbuild are added by the
+tasks (B6 / B7) whose deliverables require them.
