@@ -6,6 +6,7 @@ import {
   backendTypeSchema,
   branchNameSchema,
   branchRefSchema,
+  contentHashSchema,
   entityChangeSchema,
   idSchema,
   jsonValueSchema,
@@ -14,8 +15,10 @@ import {
   operationSchema,
   projectRecordSchema,
   taskKeySchema,
+  targetBindingSchema,
   taskSchema,
   workflowStateSchema,
+  workflowEventSchema,
 } from './model.ts'
 import { projectConfigSchema } from './config.ts'
 
@@ -146,15 +149,45 @@ export const backendPlanSchema = z.discriminatedUnion('mode', [
 ])
 export type BackendPlan = z.infer<typeof backendPlanSchema>
 
+/** Canonical local Git identity. These machine paths never enter the metadata branch. */
+export interface RepositoryIdentity {
+  worktree: string
+  gitDir: string
+  commonDir: string
+  objectFormat: 'sha1' | 'sha256'
+}
+
+export interface InitResult {
+  tip: Oid
+  project: z.infer<typeof projectRecordSchema>
+  initialized: boolean
+}
+
+/** Request result lives in the same commit as its local effects. */
+export const requestRecordSchema = z.strictObject({
+  requestId: idSchema,
+  digest: contentHashSchema,
+  actorId: idSchema,
+  taskId: z.number().int().positive(),
+  operationId: idSchema,
+  result: jsonValueSchema,
+})
+export type RequestRecord = z.infer<typeof requestRecordSchema>
+
 /** Whole project state read from refs/heads/ov-taskflow. Entity containers are Records, never Maps. */
 export const projectSnapshotSchema = z.strictObject({
   tip: oidSchema,
+  /** Live Git target facts, resolved by storage and never persisted as a second authority. */
+  repository: targetBindingSchema,
   project: projectRecordSchema,
   config: projectConfigSchema,
   localTasks: z.record(idSchema, taskSchema),
   localPullRequests: z.record(idSchema, localPullRequestSchema),
   workflows: z.record(taskKeySchema, workflowStateSchema),
   operations: z.record(idSchema, operationSchema),
+  /** Keyed by sha256(requestId), so every opaque caller id is safe as a record key. */
+  requests: z.record(contentHashSchema, requestRecordSchema),
+  events: z.record(idSchema, workflowEventSchema),
 })
 export type ProjectSnapshot = z.infer<typeof projectSnapshotSchema>
 

@@ -3,7 +3,8 @@ import assert from 'node:assert/strict'
 
 import { parseCommand } from '../src/contracts/commands.ts'
 import { parseConfig } from '../src/contracts/config.ts'
-import { oidSchema } from '../src/contracts/model.ts'
+import { branchNameSchema, branchRefSchema, taskKeySchema, oidSchema } from '../src/contracts/model.ts'
+import { fileProcess } from './process-fixture.ts'
 
 // The design's minimal configuration example, copied verbatim from
 // docs/superpowers/specs/2026-11-30-taskflow-service-design.md section 5.
@@ -91,6 +92,19 @@ test('refuses_array_shaped_oid', () => {
   assert.throws(() => oidSchema.parse('A'.repeat(40)))
   assert.throws(() => oidSchema.parse('z'.repeat(40)))
   assert.throws(() => oidSchema.parse(sha1 + 'a'))
+})
+
+test('branch_schema_matches_real_git_including_unicode_and_components', () => {
+  for (const name of ['main', '功能/任务', 'emoji/🚀', 'feature/.hidden', 'feature/x.lock/next', 'x.lock', 'HEAD', '-bad', 'a..b', 'a@{b', 'a/b.', 'a//b', 'a\\b', 'a b']) {
+    const git = fileProcess('git', ['check-ref-format', '--branch', name], process.cwd())
+    assert.equal(branchNameSchema.safeParse(name).success, git.status === 0, name)
+    if (git.status === 0) assert.equal(branchRefSchema.parse('refs/heads/' + name), 'refs/heads/' + name)
+  }
+})
+
+test('task_keys_reject_windows_devices_but_keep_safe_prefixes', () => {
+  for (const key of ['con', 'prn', 'aux', 'nul', 'com1', 'com9', 'lpt1', 'lpt9']) assert.equal(taskKeySchema.safeParse(key).success, false, key)
+  for (const key of ['task-con', 'task-nul', 'task-com1', 'task-lpt1', 'com0', 'lpt10']) assert.equal(taskKeySchema.safeParse(key).success, true, key)
 })
 
 // --- Policy overrides share the configuration uniqueness rules (fix round 1, finding I1) ---

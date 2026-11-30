@@ -6,15 +6,16 @@ read-only web UI. It does not depend on DSH, Electron or a TypeScript runtime at
 
 ## Status
 
-This package currently contains task A1 only:
+This package currently contains tasks A1 and A2:
 
 - the typed contracts: configuration, project/domain model, commands and results, and the
   `TaskBackend` / `GitProjectStore` protocols (`src/contracts/`);
-- the CLI skeleton (`src/cli/main.ts`) with `doctor` and explicit "not implemented" failures for
-  `init`, `serve`, `mcp`, `status` and `migrate`;
-- the repeatable test entry point and build pipeline.
+- transactional Git storage, repository/common-dir identity, local task plans, atomic task creation
+  and read-only status/diff projections;
+- the CLI (`src/cli/main.ts`) with `doctor`, `init`, `task create` and `status`;
+- the repeatable test entry point and build pipeline. `serve`, `mcp` and `migrate` still fail explicitly.
 
-Later tasks add repository transactions (A2), workflow rules (A3), operations (A4), migration (A5),
+Later tasks add workflow rules (A3), operation recovery (A4), migration (A5),
 the local service and web UI (B1–B8) and remote backends (C1–C7).
 
 ## Requirements
@@ -28,6 +29,25 @@ Check both with:
 ov-taskflow doctor
 ```
 
+## Local task commands
+
+Run these against a committed local Git repository (or use `--repo <dir>`):
+
+```text
+ov-taskflow init --backend local
+ov-taskflow task create --title "Example task" --request-id example-1
+ov-taskflow status
+ov-taskflow status --task 1
+```
+
+`init` confirms the valid current branch as the target; detached HEAD requires `--target <branch>`.
+The metadata branch is updated through Git objects and CAS without checking it out. If any worktree
+has that branch checked out, writes fail. Existing `taskflow-ledger` requires A5 migration. Reuse the
+same request id and input to recover a create result without duplicating the task.
+
+The writer identity stays under the Git common-dir; a copied ledger without that local owner
+is read-only until explicit handoff. Local status does not create assignments, dispatch agents or run checks.
+
 ## Development
 
 Install the exact pinned dependencies and the committed lockfile:
@@ -40,7 +60,7 @@ Run one or more suites (no Bash globs, no runner pipes):
 
 ```text
 pnpm --dir service test contracts
-pnpm --dir service test contracts cli
+pnpm --dir service test storage local-backend contracts cli
 pnpm --dir service test all
 pnpm --dir service run typecheck
 pnpm --dir service run build
@@ -59,7 +79,10 @@ compiles `src/` with NodeNext (output: `dist/src/...`, entry point `dist/src/cli
 | `src/contracts/config.ts` | Project configuration schema and `parseConfig` |
 | `src/contracts/commands.ts` | `CommandEnvelope`, typed commands, results, queries |
 | `src/contracts/backend.ts` | `TaskBackend`, `GitProjectStore`, native DTOs and plans |
-| `src/cli/main.ts` | `main(argv, io)` entry point and `doctor` checks |
+| `src/cli/main.ts` | Local operator CLI and `doctor` checks |
+| `src/infrastructure/git/` | Bounded argv runner, repository identity, atomic metadata store |
+| `src/backends/local/` | Pure local entity plans and same-commit task create |
+| `src/application/query.ts` | Read-only status projection and bounded fixed-commit diff |
 | `test/` | Public test fixtures (`repoFixture`, `unwrap`) and suites |
 
 The development package manager is `pnpm@11.28.5`, declared through the `packageManager` field and

@@ -1,5 +1,12 @@
 #!/usr/bin/env node
-import { spawnSync } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { git } from '../infrastructure/git/runner.ts'
+import { locateRepository, currentBranch } from '../infrastructure/git/repository.ts'
+import { GitProjectStore, initializeProject } from '../infrastructure/git/store.ts'
+import { createLocalTask } from '../backends/local/index.ts'
+import { projectQuery } from '../application/query.ts'
+import { parseConfig } from '../contracts/config.ts'
+import type { ActorContext } from '../contracts/model.ts'
 import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
@@ -15,7 +22,7 @@ export interface CliIO {
 /** Toolchain facts are injected so doctor can be tested without starting a child process. */
 export interface ToolchainProbe {
   nodeVersion: string
-  gitVersion(): string
+  gitVersion(): string | Promise<string>
 }
 
 const USAGE = [
@@ -23,6 +30,7 @@ const USAGE = [
   '',
   'Commands:',
   '  init   [--backend local]   create the data branch and project configuration',
+  '  task create --title <text> [--repo <dir>] [--request-id <id>]',
   '  serve  [--repo <dir>]      run the local service in the foreground',
   '  mcp    [--repo <dir>]      connect a stdio MCP client to a running service',
   '  status [--repo <dir>]      print the bounded project summary',
@@ -72,7 +80,7 @@ export async function runDoctor(probe: ToolchainProbe, io: CliIO): Promise<numbe
 
   let gitOutput: string | null = null
   try {
-    gitOutput = probe.gitVersion()
+    gitOutput = await probe.gitVersion()
   } catch (error) {
     failures += 1
     io.err(`error: git is not available: ${message(error)}`)
@@ -98,18 +106,12 @@ export async function runDoctor(probe: ToolchainProbe, io: CliIO): Promise<numbe
 export function defaultToolchainProbe(): ToolchainProbe {
   return {
     nodeVersion: process.versions.node,
-    gitVersion: () => {
-      const result = spawnSync('git', ['--version'], { encoding: 'utf8' })
-      if (result.error) throw result.error
-      if (result.status !== 0) throw new Error(`git --version exited with status ${String(result.status)}`)
-      return result.stdout.trim()
-    },
+    gitVersion: () => git(process.cwd(), ['--version']),
   }
 }
 
 /**
- * CLI entry point. Task A1 ships the contract package and toolchain checks only: commands that
- * would mutate state are refused with an explicit error instead of a stub that reports success.
+ * Local operator entry point. Unavailable workflow, server and migration stages fail explicitly.
  */
 export async function main(argv: string[], io: CliIO): Promise<number> {
   const command = argv[0]
@@ -128,18 +130,70 @@ export async function main(argv: string[], io: CliIO): Promise<number> {
     case 'doctor':
       return runDoctor(defaultToolchainProbe(), io)
     case 'init':
+    case 'task':
+    case 'status':
+      try { return await localCommand(argv, io) }
+      catch (error) { io.err('error: ' + message(error)); return 1 }
     case 'serve':
     case 'mcp':
-    case 'status':
     case 'migrate':
       io.err(`error: '${command}' is not implemented in this build; no project, workspace or remote state was changed`)
-      io.err('this build ships the configuration and command contracts only')
+      io.err('this command is reserved for a later implementation stage')
       return 1
     default:
       io.err(`error: unknown command '${command}'`)
       io.err(USAGE)
       return 1
   }
+}
+
+const operator: ActorContext = { principalId: 'local-operator', role: 'coordinator', assignmentId: null, scopes: ['*'], evidenceLevel: 'operator-attested', sessionRef: null }
+function optionsOf(values: string[], allowed: readonly string[]): Record<string, string> {
+  const options: Record<string, string> = {}
+  for (let i = 0; i < values.length; i += 2) {
+    const key = values[i], value = values[i + 1]
+    if (!key || !allowed.includes(key) || value === undefined || Object.hasOwn(options, key)) throw new Error('invalid_request: invalid or duplicate option ' + String(key))
+    options[key] = value
+  }
+  return options
+}
+async function localCommand(argv: string[], io: CliIO): Promise<number> {
+  const command = argv[0]
+  const create = command === 'task' && argv[1] === 'create'
+  if (command === 'task' && !create) throw new Error('unsupported_command: expected task create')
+  const allowed = command === 'init' ? ['--repo', '--backend', '--target'] : create ? ['--repo', '--title', '--body', '--request-id'] : ['--repo', '--task', '--cursor', '--limit']
+  const options = optionsOf(argv.slice(create ? 2 : 1), allowed)
+  const repo = await locateRepository(options['--repo'] ?? process.cwd())
+  if (command === 'init') {
+    if ((options['--backend'] ?? 'local') !== 'local') throw new Error('capability_missing: only local backend is available')
+    const target = options['--target'] ?? await currentBranch(repo)
+    const config = parseConfig({ schemaVersion: 1, minimumWriterProtocol: 1, backend: { type: 'local' }, repository: { targetBranch: target }, workflow: { designRequired: true, reviewers: [{ id: 'behavior', focus: '需求、行为与边界' }, { id: 'quality', focus: '代码、测试与回归' }], checks: [{ id: 'test', source: 'local', argv: ['node', '--test'] }], acceptanceRequired: true, maxActiveTasks: 4, maxRepairRounds: 3, minimumDecisionEvidence: 'operator-attested' } })
+    io.out(JSON.stringify(await initializeProject(repo, config, operator)))
+    return 0
+  }
+  const store = await GitProjectStore.open(repo)
+  if (create) {
+    const title = options['--title']
+    if (!title?.trim()) throw new Error('invalid_request: task create requires --title')
+    const requestId = options['--request-id'] ?? randomUUID()
+    const result = await createLocalTask(store, { schemaVersion: 1, requestId, expectedVersion: null, command: { kind: 'task.create', title, body: options['--body'] ?? '', target: null, acceptance: null, policy: null } }, operator)
+    if (!result.ok) { io.err(JSON.stringify(result)); return 1 }
+    io.out(JSON.stringify({ requestId, ...result }))
+    return 0
+  }
+  const snapshot = await store.read()
+  if (options['--task'] !== undefined) {
+    const result = projectQuery(snapshot, { kind: 'status', taskId: Number(options['--task']), cursor: null, limit: 1 }, operator)
+    if (!result.ok) { io.err(JSON.stringify(result)); return 1 }
+    io.out(JSON.stringify(result))
+  } else {
+    const offset = Number(options['--cursor'] ?? '0'), limit = Number(options['--limit'] ?? '20')
+    if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isInteger(limit) || limit < 1 || limit > 100) throw new Error('invalid_request: invalid pagination')
+    const tasks = Object.values(snapshot.localTasks).sort((a, b) => a.taskId - b.taskId)
+    const items = tasks.slice(offset, offset + limit).map(task => projectQuery(snapshot, { kind: 'status', taskId: task.taskId, cursor: null, limit: 1 }, operator))
+    io.out(JSON.stringify({ projectId: snapshot.project.projectId, tip: snapshot.tip, items, cursor: offset + items.length < tasks.length ? String(offset + items.length) : null, omittedCount: Math.max(0, tasks.length - offset - items.length) }))
+  }
+  return 0
 }
 
 function processIO(): CliIO {

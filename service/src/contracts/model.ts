@@ -18,6 +18,7 @@ export type TaskId = z.infer<typeof taskIdSchema>
 export const taskKeySchema = z
   .string()
   .regex(/^[a-z0-9][a-z0-9-]{0,63}$/, 'taskKey is encoded by the service and must be filesystem safe')
+  .refine((value) => !/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(value), 'Windows device names are not safe task keys')
 export type TaskKey = z.infer<typeof taskKeySchema>
 
 export const counterSchema = z.number().int().nonnegative()
@@ -26,14 +27,12 @@ export type Counter = z.infer<typeof counterSchema>
 export const contentHashSchema = z.string().regex(/^[0-9a-f]{64}$/, 'expected a lowercase sha256 hex digest')
 export type ContentHash = z.infer<typeof contentHashSchema>
 
-const branchNamePattern = /^[A-Za-z0-9._/-]+$/
-
+// Git check-ref-format --branch rules; Unicode is valid and must not be ASCII-normalized.
 function isBranchName(value: string): boolean {
-  if (!branchNamePattern.test(value)) return false
-  if (value.includes('..') || value.includes('//') || value.includes('@{')) return false
-  if (value.startsWith('/') || value.startsWith('.') || value.startsWith('-')) return false
-  if (value.endsWith('/') || value.endsWith('.') || value.endsWith('.lock')) return false
-  return true
+  if (/[\x00-\x20\x7f~^:?*\[\\]/u.test(value)) return false
+  if (value === 'HEAD' || value.startsWith('-') || value.endsWith('.')) return false
+  if (value.includes('..') || value.includes('@{')) return false
+  return value.split('/').every((part) => part.length > 0 && !part.startsWith('.') && !part.endsWith('.lock'))
 }
 
 export const branchNameSchema = z.string().min(1).refine(isBranchName, 'invalid Git branch name')
@@ -177,10 +176,12 @@ export type NativeCheck = z.infer<typeof nativeCheckSchema>
 
 /** Stable project identity and writer attribution stored in project.json. */
 export const projectRecordSchema = z.strictObject({
+  schemaVersion: z.literal(1),
   projectId: idSchema,
+  configRevision: counterSchema,
   revision: counterSchema,
   writerId: idSchema,
-  writerProtocol: z.number().int().positive(),
+  writerProtocol: z.literal(1),
   createdAt: timestampSchema,
 })
 export type ProjectRecord = z.infer<typeof projectRecordSchema>

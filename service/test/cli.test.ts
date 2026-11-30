@@ -11,7 +11,7 @@ function recorder(): { io: CliIO; out: string[]; err: string[] } {
 }
 
 test('reports_unimplemented_commands_as_explicit_errors', async () => {
-  const cases = [['serve'], ['init', '--backend', 'local'], ['mcp', '--repo', '.'], ['status'], ['migrate', '--dry-run']]
+  const cases = [['serve'], ['mcp', '--repo', '.'], ['migrate', '--dry-run']]
   for (const argv of cases) {
     const r = recorder()
     const code = await main(argv, r.io)

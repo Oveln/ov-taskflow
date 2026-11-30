@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process'
+import { fileProcess } from './process-fixture.ts'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -38,8 +38,7 @@ export async function repoFixture(t: TestContext, options: RepoFixtureOptions = 
   }
 
   const git = (argv: string[]): string => {
-    const result = spawnSync('git', argv, { cwd: root, encoding: 'utf8', env: gitEnv })
-    if (result.error) throw new Error(`git ${argv.join(' ')} failed to start: ${result.error.message}`)
+    const result = fileProcess('git', argv, root, gitEnv)
     if (result.status !== 0) throw new Error(`git ${argv.join(' ')} exited with ${String(result.status)}: ${result.stderr}`)
     return result.stdout.trim()
   }
