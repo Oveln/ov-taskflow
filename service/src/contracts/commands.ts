@@ -20,6 +20,7 @@ import {
   sessionRefSchema,
   taskIdSchema,
   timestampSchema,
+  taskKeySchema,
   versionStampSchema,
   waitingForSchema,
   workflowPhaseSchema,
@@ -41,6 +42,9 @@ export const errorCodeSchema = z.enum([
   'not_found',
   'unsupported_command',
   'internal_error',
+  'continuation_unavailable',
+  'workspace_conflict',
+  'workspace_dirty',
 ])
 export type ErrorCode = z.infer<typeof errorCodeSchema>
 
@@ -193,8 +197,8 @@ const assignmentTransitionCommand = z.strictObject({
 const designSubmitCommand = z.strictObject({
   kind: z.literal('design.submit'),
   taskId: taskIdSchema,
-  revisionId: idSchema,
-  designHash: contentHashSchema,
+  revisionId: idSchema.optional(),
+  designHash: contentHashSchema.optional(),
   content: z.string().min(1),
   evidenceLevel: evidenceLevelSchema,
 })
@@ -202,11 +206,11 @@ const designSubmitCommand = z.strictObject({
 const deliverySubmitCommand = z.strictObject({
   kind: z.literal('delivery.submit'),
   taskId: taskIdSchema,
-  revisionId: idSchema,
-  branch: branchNameSchema,
-  head: oidSchema,
-  baseOid: oidSchema,
-  targetRef: branchRefSchema,
+  revisionId: idSchema.optional(),
+  branch: branchNameSchema.optional(),
+  head: oidSchema.optional(),
+  baseOid: oidSchema.optional(),
+  targetRef: branchRefSchema.optional(),
   fixes: z.array(z.strictObject({ findingId: idSchema, summary: z.string().min(1) })),
 })
 
@@ -360,6 +364,29 @@ export interface ApplicationDeps<TWorkspace = unknown, TExecutor = unknown> {
   executor: TExecutor
   clock: Clock
   ids: IdSource
+}
+
+/** Portable workspace intent. Machine paths exist only in the verified local DTO / local registry. */
+export const workspaceRoleSchema = roleSchema.exclude(['coordinator'])
+export const workspaceActionSchema = z.strictObject({
+  actionId: idSchema,
+  kind: z.literal('prepare_workspace'),
+  stamp: versionStampSchema,
+  payload: z.strictObject({ workspaceId: idSchema, taskId: taskIdSchema, taskKey: taskKeySchema, role: workspaceRoleSchema }),
+})
+export type WorkspaceAction = z.infer<typeof workspaceActionSchema>
+export const verifiedWorkspaceSchema = z.strictObject({
+  workspaceId: idSchema, taskId: taskIdSchema, taskKey: taskKeySchema, role: workspaceRoleSchema,
+  cwd: z.string().min(1), commonDir: z.string().min(1), branch: branchNameSchema.nullable(),
+  head: oidSchema, stamp: versionStampSchema,
+})
+export type VerifiedWorkspace = z.infer<typeof verifiedWorkspaceSchema>
+export const attachWorkspaceSchema = z.strictObject({ action: workspaceActionSchema, cwd: z.string().min(1) })
+export type AttachWorkspace = z.infer<typeof attachWorkspaceSchema>
+export interface WorkspacePort {
+  ensure(action: WorkspaceAction): Promise<VerifiedWorkspace>
+  verify(workspaceId: string, stamp: z.infer<typeof versionStampSchema>): Promise<VerifiedWorkspace>
+  attach(input: AttachWorkspace, actor: ActorContext): Promise<VerifiedWorkspace>
 }
 
 export interface Application {

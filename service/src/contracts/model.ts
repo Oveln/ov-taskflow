@@ -280,6 +280,7 @@ export type AssignmentState = z.infer<typeof assignmentStateSchema>
 
 export const assignmentSchema = z.strictObject({
   assignmentId: idSchema,
+  workspaceId: idSchema.optional(),
   principalId: idSchema.optional(),
   reviewerId: idSchema.nullable().optional(),
   stamp: versionStampSchema.optional(),
@@ -596,6 +597,7 @@ export const blockerCodeSchema = z.enum([
   'conflict',
   'capability_missing',
   'agent_unavailable',
+  'continuation_unavailable',
   'external_change',
   'uncertain_operation',
   'missing_evidence',

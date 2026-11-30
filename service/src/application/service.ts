@@ -1,17 +1,17 @@
-import type { Application, ApplicationDeps, CommandEnvelope, CommandResult, Query, QueryResult } from '../contracts/commands.ts'
+import type { Application, ApplicationDeps, CommandEnvelope, CommandResult, Query, QueryResult, WorkspacePort } from '../contracts/commands.ts'
 import { commandEnvelopeSchema, commandResultSchema } from '../contracts/commands.ts'
 import type { ProjectSnapshot } from '../contracts/backend.ts'
 import type { ActorContext, Operation, Task, Transition, WorkflowState } from '../contracts/model.ts'
 import { actorContextSchema, taskSchema, workflowStateSchema } from '../contracts/model.ts'
 import { LocalTaskBackend } from '../backends/local/index.ts'
 import { decide } from '../domain/decisions.ts'
-import { BusinessError, digest, own, put, reject } from '../domain/review.ts'
+import { boundAssignment, BusinessError, digest, own, put, reject } from '../domain/review.ts'
 import { projectQuery } from './query.ts'
 import { currentStamp, deriveWorkflow, factsFromSnapshot } from '../domain/workflow.ts'
 import { applyTransition, prepareActions, sameStamp } from '../engine/operations.ts'
 import { createAdvance } from '../engine/advance.ts'
 
-const supported = new Set(['task.create', 'task.update', 'feedback', 'decision.record', 'review.submit', 'control', 'advance'])
+const supported = new Set(['task.create', 'task.update', 'feedback', 'design.submit', 'delivery.submit', 'decision.record', 'review.submit', 'control', 'advance'])
 const known = new Set([...supported, 'task.adopt', 'assignment.transition', 'design.submit', 'delivery.submit', 'acceptance.submit', 'check.run', 'advance'])
 function failure(code: BusinessError['code'], message: string): CommandResult { return { ok: false, error: { code, message, detail: null }, projection: null } }
 function authorizeCreate(actor: ActorContext, snapshot: ProjectSnapshot): void { if (actor.role !== 'coordinator' || !actor.scopes.includes('*') && !actor.scopes.includes('project:' + snapshot.project.projectId)) reject('authorization_required', 'coordinator with project scope required for task.create') }
@@ -21,6 +21,31 @@ function initializeWorkflow(task: Task, snapshot: ProjectSnapshot, now: string, 
 /** Local business routing persists actions in its transaction; executors remain injected ports. */
 export function createApplication(deps: ApplicationDeps): Application {
   const advance = createAdvance(deps)
+  async function submission(snapshot: ProjectSnapshot, envelope: CommandEnvelope, actor: ActorContext): Promise<CommandEnvelope> {
+    const command = envelope.command
+    if (command.kind !== 'design.submit' && command.kind !== 'delivery.submit' && command.kind !== 'review.submit') return envelope
+    const task = own(snapshot.localTasks, String(command.taskId)), workflow = task && own(snapshot.workflows, task.taskKey)
+    if (!task || !workflow) reject('not_found', 'submission task/workflow missing')
+    if (!actor.scopes.includes('*') && !actor.scopes.includes('project:' + snapshot.project.projectId) && !actor.scopes.includes('task:' + task.taskId)) reject('authorization_required', 'submission requires task scope')
+    const stamp = currentStamp(task, factsFromSnapshot(snapshot, task, workflow))
+    if (!envelope.expectedVersion || !sameStamp(envelope.expectedVersion, stamp)) reject('stale_version', 'submission inputs moved')
+    const role = command.kind === 'design.submit' ? 'design' : command.kind === 'delivery.submit' ? 'implement' : 'review'
+    const assignment = boundAssignment(workflow, actor, role, stamp)
+    const workspace = deps.workspace as Partial<WorkspacePort> | null
+    if (!workspace || typeof workspace.verify !== 'function') reject('capability_missing', 'verified workspace service is unavailable')
+    if (!assignment.workspaceId) reject('continuation_unavailable', 'bound assignment workspace is unavailable')
+    const area = await workspace.verify(assignment.workspaceId, stamp)
+    if (area.taskId !== task.taskId || area.taskKey !== task.taskKey || area.role !== role || area.workspaceId !== assignment.workspaceId) reject('workspace_conflict', 'verified workspace does not belong to the bound assignment')
+    if (command.kind === 'design.submit') {
+      const designHash = digest(command.content)
+      if (command.designHash !== undefined && command.designHash !== designHash) reject('invalid_request', 'design content hash mismatch')
+      return { ...envelope, command: { ...command, revisionId: command.revisionId ?? workflow.revisionId, designHash } }
+    }
+    if (command.kind === 'review.submit') return envelope
+    if (area.branch === null) reject('workspace_conflict', 'delivery requires the persistent implementation branch')
+    if (command.head !== undefined && command.head !== area.head || command.branch !== undefined && command.branch !== area.branch || command.baseOid !== undefined && command.baseOid !== task.target.baseOid || command.targetRef !== undefined && command.targetRef !== task.target.targetRef) reject('stale_version', 'caller delivery claims differ from actual clean workspace Git facts')
+    return { ...envelope, command: { ...command, revisionId: command.revisionId ?? deps.ids.next('revision'), branch: area.branch, head: area.head, baseOid: task.target.baseOid, targetRef: task.target.targetRef } }
+  }
   async function execute(input: CommandEnvelope, actorInput: ActorContext): Promise<CommandResult> {
     const rawKind: unknown = input?.command?.kind
     const parsed = commandEnvelopeSchema.safeParse(input)
@@ -48,6 +73,7 @@ export function createApplication(deps: ApplicationDeps): Application {
           }
         }
       }
+      const verifiedEnvelope = await submission(snapshot, envelope, actor)
       const transaction = await deps.store.transact(snapshot.tip, draft => {
         const now = deps.clock.now()
         let task: Task
@@ -81,8 +107,16 @@ export function createApplication(deps: ApplicationDeps): Application {
             const stamp = currentStamp(currentTask, factsFromSnapshot(draft, currentTask, currentWorkflow))
             if (!envelope.expectedVersion || !sameStamp(envelope.expectedVersion, stamp)) reject('stale_version', 'advance inputs moved')
             transition = { entityChanges: [], events: [], actions: deriveWorkflow(currentTask, factsFromSnapshot(draft, currentTask, currentWorkflow), draft.config.workflow).actions }
-          } else transition = decide(draft, envelope, actor, { now, idSeed: deps.ids.next('transition') })
+          } else transition = decide(draft, verifiedEnvelope, actor, { now, idSeed: deps.ids.next('transition') })
           applyTransition(draft, transition)
+          if (command.kind === 'delivery.submit') {
+            const updated = own(draft.workflows, currentTask.taskKey)!
+            const revision = own(updated.deliveries, updated.stamp.revisionId!)!
+            const prior = Object.values(draft.localPullRequests).find(pr => pr.taskKey === currentTask.taskKey)
+            if (prior && prior.state !== 'open') reject('stale_version', 'delivery publication is closed')
+            const id = prior?.localPullRequestId ?? deps.ids.next('pull-request')
+            put(draft.localPullRequests, id, { localPullRequestId: id, taskKey: currentTask.taskKey, backendRef: prior?.backendRef ?? { type: 'local', instance: draft.project.projectId, project: draft.project.projectId, objectType: 'pr', nativeId: id }, sourceBranch: revision.branch, targetRef: revision.targetRef, head: revision.head, baseOid: revision.baseOid, state: 'open', createdAt: prior?.createdAt ?? now, updatedAt: now })
+          }
           actionOperations = prepareActions(draft, envelope, transition, { actor, clock: deps.clock, ids: deps.ids })
           const changed = own(draft.localTasks, String(command.taskId))
           if (!changed) throw new Error('domain_task_missing')

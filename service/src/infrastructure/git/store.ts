@@ -118,7 +118,36 @@ async function publish(repo: RepositoryIdentity, snapshot: ProjectSnapshot, oldT
     const tip = oidSchema.parse(await git(repo.worktree, args, { input: SUBJECT_PREFIX + snapshot.project.writerId + '\n', env }))
     await assertWritableWorktrees(repo)
     const expected = oldTip ?? '0'.repeat(repo.objectFormat === 'sha1' ? 40 : 64)
-    const result = await runGit(repo.worktree, ['update-ref', METADATA_REF, tip, expected])
+    // Publish metadata and immutable code evidence in one Git ref transaction.
+    const protectedRefs = new Map<string, string>()
+    for (const task of Object.values(snapshot.localTasks)) protectedRefs.set('refs/ov-taskflow/tasks/' + task.taskKey + '/base', task.target.baseOid)
+    for (const workflow of Object.values(snapshot.workflows)) for (const revision of Object.values(workflow.deliveries)) {
+      const prefix = 'refs/ov-taskflow/revisions/' + digest(revision.revisionId)
+      for (const [ref, oid] of [[prefix + '/head', revision.head], [prefix + '/base', revision.baseOid]] as const) {
+        if (protectedRefs.has(ref) && protectedRefs.get(ref) !== oid) throw new Error('stale_version: revision protection identity collision')
+        protectedRefs.set(ref, oid)
+      }
+    }
+    const commands = ['start', 'update ' + METADATA_REF + ' ' + tip + ' ' + expected]
+    const observedRefs = new Map<string, string>()
+    if (protectedRefs.size) {
+      const refs = await git(repo.worktree, ['for-each-ref', '--format=%(refname) %(objectname)', 'refs/ov-taskflow/'])
+      for (const line of refs.split(String.fromCharCode(10)).filter(Boolean)) {
+        const [ref, oid] = line.split(' ')
+        if (!ref || !oid) throw new Error('protected_ref_read_failed')
+        observedRefs.set(ref, oid)
+      }
+    }
+    for (const [ref, oid] of protectedRefs) {
+      const observed = observedRefs.get(ref)
+      if (observed === undefined) commands.push('create ' + ref + ' ' + oid)
+      else {
+        if (observed !== oid) throw new Error('stale_version: protected code ref does not match frozen evidence')
+        commands.push('verify ' + ref + ' ' + oid)
+      }
+    }
+    commands.push('prepare', 'commit', '')
+    const result = await runGit(repo.worktree, ['update-ref', '--stdin'], { input: commands.join(String.fromCharCode(10)) })
     if (result.status !== 0) throw new Error('stale_version: metadata ref compare-and-swap failed')
     return tip
   } finally { await rm(temp, { recursive: true, force: true }) }

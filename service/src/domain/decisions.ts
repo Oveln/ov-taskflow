@@ -61,6 +61,7 @@ export function decide(snapshot: ProjectSnapshot, input: CommandEnvelope, actorI
       break
     }
     case 'design.submit': {
+      if (!command.revisionId || !command.designHash) reject('invalid_request', 'design input must be frozen by the application')
       boundAssignment(workflow, actor, 'design', stamp)
       if (command.revisionId !== workflow.revisionId) reject('stale_version', 'design input revision is stale')
       if (!command.content.trim() || digest(command.content) !== command.designHash) reject('invalid_request', 'design content hash mismatch')
@@ -86,6 +87,7 @@ export function decide(snapshot: ProjectSnapshot, input: CommandEnvelope, actorI
       break
     }
     case 'delivery.submit': {
+      if (!command.revisionId || !command.branch || !command.head || !command.baseOid || !command.targetRef) reject('invalid_request', 'delivery input must be verified and frozen by the application')
       const assignment = boundAssignment(workflow, actor, 'implement', stamp)
       const projection = deriveWorkflow(task, factsFromSnapshot(snapshot, task, workflow), policy)
       if (projection.phase === 'awaiting_design' || projection.phase === 'awaiting_design_decision') reject('stale_version', 'design decision required before implementation delivery')

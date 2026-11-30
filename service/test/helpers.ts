@@ -10,6 +10,14 @@ import type { ProjectSnapshot } from '../src/contracts/backend.ts'
 import type { WorkflowPolicy } from '../src/contracts/config.ts'
 import type { WorkflowFacts } from '../src/domain/workflow.ts'
 import { createHash } from 'node:crypto'
+import { createApplication } from '../src/application/service.ts'
+import { GitProjectStore, initializeProject } from '../src/infrastructure/git/store.ts'
+import { locateRepository } from '../src/infrastructure/git/repository.ts'
+import { WorkspaceManager } from '../src/infrastructure/workspaces.ts'
+import type { Command, CommandKind, ApplicationDeps, WorkspaceAction } from '../src/contracts/commands.ts'
+import type { Role } from '../src/contracts/model.ts'
+import { currentStamp, factsFromSnapshot } from '../src/domain/workflow.ts'
+import { config as localConfig, actor as localActor } from './local-fixture.ts'
 
 export interface RepoFixtureOptions {
   objectFormat?: 'sha1' | 'sha256'
@@ -77,6 +85,67 @@ export function unwrap<T>(result: CommandResult): T {
   }
   return result.data as T
 }
+
+export interface ApplicationFixtureOptions extends RepoFixtureOptions {
+  differentWorktree?: boolean
+  designRequired?: boolean
+}
+
+/** Real application + Git with deterministic clocks/ids; role binding is fixture-only until B2. */
+export async function applicationFixture(t: TestContext, options: ApplicationFixtureOptions = {}) {
+  const repo = await repoFixture(t, options)
+  const identity = await locateRepository(repo.root)
+  const configuration = structuredClone(localConfig)
+  configuration.workflow.designRequired = options.designRequired ?? true
+  const lead = structuredClone(localActor)
+  await initializeProject(identity, configuration, lead)
+  let servingIdentity = identity
+  if (options.differentWorktree) {
+    const cwd = join(repo.root, 'serve 中文 worktree')
+    repo.git(['worktree', 'add', '-b', 'serve-other', cwd])
+    servingIdentity = await locateRepository(cwd)
+  }
+  const store = await GitProjectStore.open(servingIdentity)
+  const now = '2026-11-30T12:00:00Z'
+  let id = 0, request = 0
+  const clock = { now: () => now }, ids = { next: (prefix: string) => prefix + '-' + ++id }
+  const deps = { repository: servingIdentity, store, clock, ids }
+  const workspace = new WorkspaceManager(deps)
+  const applicationDeps: ApplicationDeps = { ...deps, workspace, executor: null, backends: { get: () => { throw new Error('fixture has no remote backend') } } }
+  const app = createApplication(applicationDeps)
+  const actors: Record<Exclude<Role, 'coordinator'>, ActorContext> = Object.fromEntries(['design', 'implement', 'review', 'acceptance'].map(role => [role, { principalId: role + '-principal', role, assignmentId: role + '-assignment', scopes: ['task:1'], evidenceLevel: 'assignment-scoped', sessionRef: { harness: 'fixture', installation: 'test', session: role } }])) as Record<Exclude<Role, 'coordinator'>, ActorContext>
+  async function task(taskId = 1) { return (await store.read()).localTasks[String(taskId)]! }
+  async function workflow(taskId = 1) { const s = await store.read(); return s.workflows[s.localTasks[String(taskId)]!.taskKey]! }
+  async function call(kind: CommandKind, payload: Record<string, unknown> = {}, actor = lead): Promise<CommandResult> {
+    const snapshot = await store.read(), taskId = typeof payload.taskId === 'number' ? payload.taskId : 1
+    const item = snapshot.localTasks[String(taskId)], w = item && snapshot.workflows[item.taskKey]
+    const defaults = kind === 'task.create' ? { title: 'fixture task', body: 'requirements', target: null, acceptance: null, policy: null } : {}
+    return app.execute({ schemaVersion: 1, requestId: 'fixture-request-' + ++request, expectedVersion: item && w ? currentStamp(item, factsFromSnapshot(snapshot, item, w)) : null, command: { ...defaults, kind, ...payload } as Command }, actor)
+  }
+  unwrap(await call('task.create'))
+  async function intent(role: Exclude<Role, 'coordinator'>, workspaceId = ids.next('workspace')): Promise<WorkspaceAction> {
+    const snapshot = await store.read(), item = snapshot.localTasks['1']!, w = snapshot.workflows[item.taskKey]!
+    const stamp = currentStamp(item, factsFromSnapshot(snapshot, item, w))
+    const action: WorkspaceAction = { actionId: ids.next('action'), kind: 'prepare_workspace', stamp, payload: { taskId: 1, taskKey: item.taskKey, workspaceId, role } }
+    await store.transact(snapshot.tip, draft => {
+      const operationId = ids.next('operation')
+      draft.operations[operationId] = { operationId, requestDigest: createHash('sha256').update(JSON.stringify(action)).digest('hex'), taskId: 1, taskKey: item.taskKey, action, stamp, target: { kind: 'task', nativeRef: item.backendRef, branchRef: null }, state: 'planned', attempts: 0, receipt: null, owner: lead.principalId, createdAt: now, updatedAt: now }
+    })
+    return action
+  }
+  async function prepare(role: Exclude<Role, 'coordinator'>) {
+    const action = await intent(role), area = await workspace.ensure(action), snapshot = await store.read()
+    await store.transact(snapshot.tip, draft => {
+      const item = draft.localTasks['1']!, w = draft.workflows[item.taskKey]!, actor = actors[role]
+      w.assignments[actor.assignmentId!] = { assignmentId: actor.assignmentId!, taskKey: item.taskKey, role, principalId: actor.principalId, reviewerId: role === 'review' ? 'behavior' : null, workspaceId: area.workspaceId, stamp: { ...w.stamp }, state: 'running', sessionRef: actor.sessionRef, evidenceLevel: actor.evidenceLevel, reason: null, preparedAt: now, updatedAt: now }
+      const op = Object.values(draft.operations).find(value => value.action?.actionId === action.actionId)!
+      op.state = 'confirmed'; op.attempts = 1; op.receipt = { status: 'confirmed', evidence: { source: 'git', detail: 'verified workspace', evidenceLevel: 'operator-attested', observedAt: now } }
+    })
+    return area
+  }
+  return { app, repo, identity: servingIdentity, lead, actors, workspace, deps, store, now, task, workflow, call, intent, prepare }
+}
+export type ApplicationFixture = Awaited<ReturnType<typeof applicationFixture>>
 
 export interface ScenarioInput {
   policy?: Partial<WorkflowPolicy>
