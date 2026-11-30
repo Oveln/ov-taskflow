@@ -37,17 +37,19 @@ test('repair_fixed_is_atomic_with_new_revision', () => {
   assert.throws(() => decide(f.snapshot, command, { ...f.implementer, principalId: 'impostor' }), /authorization_required/)
 })
 
-test('approve_does_not_clear_unverified_finding', () => {
+test('approve_requires_resolution_of_fixed_findings_then_supplement_verifies', () => {
   const f = scenario()
   f.facts.workflow.findings.finding = { ...finding(f), status: 'fixed', fixedInRevisionId: 'revision-1' }
   const command = envelope(f, { kind: 'review.submit', taskId: 1, revisionId: 'revision-1', verdict: 'approve', findings: [], resolutions: [], evidenceLevel: 'assignment-scoped' })
-  const workflow = changedWorkflow(decide(f.snapshot, command, f.reviewer))
-  assert.equal(workflow.findings.finding?.status, 'fixed')
-  assert.equal(deriveWorkflow(f.task, { ...f.facts, workflow }, f.policy).phase, 'review')
+  // An incomplete approval is not a terminal submission: the review assignment must remain usable
+  // for the same-version, original-line resolution supplement.
+  assert.throws(() => decide(f.snapshot, command, f.reviewer), /invalid_request/)
+  assert.equal(f.snapshot.workflows['task-1']!.assignments['review-behavior']!.state, 'running')
   if (command.command.kind !== 'review.submit') throw new Error('fixture')
   command.command.resolutions = [{ findingId: 'finding', status: 'verified', note: 'verified on current head' }]
   const verified = changedWorkflow(decide(f.snapshot, command, f.reviewer))
   assert.equal(verified.findings.finding?.status, 'verified')
+  assert.equal(verified.assignments['review-behavior']!.state, 'submitted')
   assert.equal(deriveWorkflow(f.task, { ...f.facts, workflow: verified }, f.policy).phase, 'ready')
 })
 

@@ -466,6 +466,20 @@ export const artifactSchema = z.strictObject({
 })
 export type Artifact = z.infer<typeof artifactSchema>
 
+/** Durable source-message -> continuation identity; a replay reads this, never re-plans. */
+export const feedbackContinuationSchema = z.strictObject({
+  role: roleSchema,
+  reviewerId: idSchema.nullable(),
+  assignmentId: idSchema.nullable(),
+  operationId: idSchema.nullable(),
+  actionId: idSchema.nullable(),
+  sessionRef: sessionRefSchema.nullable(),
+  waitingFor: z.enum(['harness_dispatch', 'continuation_unavailable']),
+  reason: z.string().min(1).nullable(),
+  feedbackIds: z.array(idSchema),
+})
+export type FeedbackContinuation = z.infer<typeof feedbackContinuationSchema>
+
 export const feedbackSchema = z.strictObject({
   feedbackId: idSchema,
   taskKey: taskKeySchema,
@@ -474,6 +488,7 @@ export const feedbackSchema = z.strictObject({
   targetRole: roleSchema,
   adopted: z.boolean(),
   createdAt: timestampSchema,
+  continuation: feedbackContinuationSchema.optional(),
 })
 export type Feedback = z.infer<typeof feedbackSchema>
 

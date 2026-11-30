@@ -21,6 +21,17 @@ import type { Role } from '../src/contracts/model.ts'
 import { currentStamp, factsFromSnapshot } from '../src/domain/workflow.ts'
 import { config as localConfig, actor as localActor } from './local-fixture.ts'
 
+/**
+ * A genuinely private capability directory fixture. On Windows the worktree inherits write grants
+ * from the sandbox ACL, so a new directory under LocalAppData (which inherits a profile DACL that
+ * only this user, SYSTEM and Administrators can write) is used; no ACL is modified anywhere.
+ */
+export function privateDirectoryFixture(t: TestContext, prefix = 'taskflow-capability', base = process.cwd()): string {
+  const directory = mkdtempSync(join(base, '.b2-' + prefix + '-'))
+  t.after(() => rmSync(directory, { recursive: true, force: true }))
+  return directory
+}
+
 export interface RepoFixtureOptions {
   objectFormat?: 'sha1' | 'sha256'
   name?: string
@@ -117,8 +128,8 @@ export async function applicationFixture(t: TestContext, options: ApplicationFix
   const app = createApplication(applicationDeps)
   let secretCount = 0
   const secrets = { nextSecret: () => 'fixture-capability-' + String(++secretCount).padStart(2, '0') + '-' + 'w'.repeat(40) }
-  const capabilities = new CapabilityStore({ directory: join(repo.root, '.taskflow-capabilities'), clock, ids, secrets })
-  const assignments = createAssignmentService({ store, clock, ids, capabilities, execute: (envelope, actor) => app.execute(envelope, actor) })
+  const capabilities = new CapabilityStore({ directory: privateDirectoryFixture(t, 'capabilities', repo.root), trustedRoot: repo.root, clock, ids, secrets })
+  const assignments = createAssignmentService({ store, clock, ids, capabilities, workspace, execute: (envelope, actor) => app.execute(envelope, actor) })
   const actors: Record<Exclude<Role, 'coordinator'>, ActorContext> = Object.fromEntries(['design', 'implement', 'review', 'acceptance'].map(role => [role, { principalId: role + '-principal', role, assignmentId: role + '-assignment', scopes: ['task:1'], evidenceLevel: 'assignment-scoped', sessionRef: { harness: 'fixture', installation: 'test', session: role } }])) as Record<Exclude<Role, 'coordinator'>, ActorContext>
   async function task(taskId = 1) { return (await store.read()).localTasks[String(taskId)]! }
   async function workflow(taskId = 1) { const s = await store.read(); return s.workflows[s.localTasks[String(taskId)]!.taskKey]! }

@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto'
-import { chmod, mkdir, open, readdir, readFile, rename, rm } from 'node:fs/promises'
+import { chmod, open, readdir, readFile, rename, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { z } from 'zod'
 
@@ -7,6 +7,7 @@ import type { Clock, IdSource, SecretSource } from '../contracts/commands.ts'
 import type { ActorContext, AssignmentScope } from '../contracts/model.ts'
 import { actorContextSchema, assignmentScopeSchema } from '../contracts/model.ts'
 import { reject } from '../domain/review.ts'
+import { assertPrivateFile, ensurePrivateDirectory } from './permissions.ts'
 
 /**
  * A local capability is a bearer credential for exactly one assignment version. Only a hash is
@@ -23,6 +24,8 @@ export interface CapabilitySecret {
 
 export interface CapabilityStoreOptions {
   directory: string
+  /** The authoritative project root whose write principals define the local trust boundary. */
+  trustedRoot?: string
   clock: Clock
   ids: IdSource
   secrets: SecretSource
@@ -46,7 +49,6 @@ const recordSchema = z.strictObject({
 })
 type CapabilityRecord = z.infer<typeof recordSchema>
 
-const DIRECTORY_MODE = 0o700
 const FILE_MODE = 0o600
 
 function hashSecret(secret: string): string {
@@ -64,12 +66,14 @@ export function systemSecretSource(): SecretSource {
 
 export class CapabilityStore {
   private readonly directory: string
+  private readonly trustedRoot: string | undefined
   private readonly clock: Clock
   private readonly ids: IdSource
   private readonly secrets: SecretSource
 
   constructor(options: CapabilityStoreOptions) {
     this.directory = options.directory
+    this.trustedRoot = options.trustedRoot
     this.clock = options.clock
     this.ids = options.ids
     this.secrets = options.secrets
@@ -92,6 +96,8 @@ export class CapabilityStore {
       if (isCode(error, 'ENOENT')) return undefined
       throw error
     }
+    // A writable-by-others credential file can never authenticate, regardless of its contents.
+    assertPrivateFile(this.path(hash), { trustedRoot: this.trustedRoot })
     try {
       return recordSchema.parse(JSON.parse(raw))
     } catch {
@@ -101,7 +107,7 @@ export class CapabilityStore {
   }
 
   private async writeRecord(record: CapabilityRecord): Promise<void> {
-    await mkdir(this.directory, { recursive: true, mode: DIRECTORY_MODE })
+    ensurePrivateDirectory(this.directory, { trustedRoot: this.trustedRoot })
     const path = this.path(record.secretHash)
     let handle
     try {
@@ -116,9 +122,12 @@ export class CapabilityStore {
       await handle.close()
     }
     await this.restrict(path)
+    assertPrivateFile(path, { trustedRoot: this.trustedRoot })
   }
 
   private async rewrite(record: CapabilityRecord): Promise<void> {
+    ensurePrivateDirectory(this.directory, { trustedRoot: this.trustedRoot })
+    assertPrivateFile(this.path(record.secretHash), { trustedRoot: this.trustedRoot })
     const path = this.path(record.secretHash)
     const temporary = path + '.' + record.capabilityId + '.next'
     await rm(temporary, { force: true })
@@ -131,6 +140,7 @@ export class CapabilityStore {
     await this.restrict(temporary)
     await rename(temporary, path)
     await this.restrict(path)
+    assertPrivateFile(path, { trustedRoot: this.trustedRoot })
   }
 
   /** Issue one credential. The returned secret is the only raw copy; only its hash is persisted. */
@@ -158,6 +168,7 @@ export class CapabilityStore {
   /** Verify a bearer token and derive the actor context exclusively from the persisted scope. */
   async verify(secret: string, context?: CapabilityVerifyContext): Promise<ActorContext> {
     if (typeof secret !== 'string' || secret.length < 32) reject('authorization_required', 'capability is not recognized')
+    ensurePrivateDirectory(this.directory, { trustedRoot: this.trustedRoot })
     const hash = hashSecret(secret)
     const record = await this.readRecord(hash)
     if (!record || record.secretHash !== hash || record.status !== 'active') reject('authorization_required', 'capability is not recognized')
@@ -191,6 +202,7 @@ export class CapabilityStore {
   }
 
   private async activeRecords(): Promise<CapabilityRecord[]> {
+    ensurePrivateDirectory(this.directory, { trustedRoot: this.trustedRoot })
     let names: string[]
     try {
       names = await readdir(this.directory)

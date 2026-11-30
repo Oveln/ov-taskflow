@@ -1,18 +1,19 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { CapabilityStore } from '../src/server/auth.ts'
 import type { CapabilitySecret } from '../src/server/auth.ts'
+import { assessDirectoryPermissions, assessFilePermissions } from '../src/server/permissions.ts'
 import type { TestContext } from 'node:test'
 import type { AssignmentScope } from '../src/contracts/model.ts'
 import type { CommandEnvelope } from '../src/contracts/commands.ts'
 import { actorContextSchema } from '../src/contracts/model.ts'
 import { decide } from '../src/domain/decisions.ts'
-import { scenario } from './helpers.ts'
+import { privateDirectoryFixture, scenario } from './helpers.ts'
 
 const NOW = '2026-11-30T12:00:00Z'
 
@@ -39,15 +40,15 @@ function scope(overrides: Partial<AssignmentScope> = {}): AssignmentScope {
 }
 
 function storeFixture(t: TestContext) {
-  const directory = mkdtempSync(join(tmpdir(), 'taskflow-capability-'))
-  t.after(() => rmSync(directory, { recursive: true, force: true }))
+  const directory = privateDirectoryFixture(t)
   let id = 0
   let secret = 0
   const clock = { now: () => NOW }
   const ids = { next: (prefix: string) => prefix + '-' + ++id }
   const secrets = { nextSecret: () => 'test-capability-secret-' + String(++secret).padStart(2, '0') + '-' + 'z'.repeat(40) }
-  const store = new CapabilityStore({ directory, clock, ids, secrets })
-  const reopen = (now = NOW) => new CapabilityStore({ directory, clock: { now: () => now }, ids, secrets })
+  const trustedRoot = process.cwd()
+  const store = new CapabilityStore({ directory, trustedRoot, clock, ids, secrets })
+  const reopen = (now = NOW) => new CapabilityStore({ directory, trustedRoot, clock: { now: () => now }, ids, secrets })
   return { directory, clock, ids, seals: secrets, store, reopen }
 }
 
@@ -85,6 +86,10 @@ test('capability_store_persists_only_a_hash_and_verifies_after_restart', async (
   assert.deepEqual([...actor.scopes].sort(), ['project:project', 'task:1'])
 
   await assert.rejects(() => f.reopen().verify('forged-secret-' + 'q'.repeat(40)), /authorization_required/)
+  const directoryAssessment = assessDirectoryPermissions(f.directory, { trustedRoot: process.cwd() })
+  assert.equal(directoryAssessment.private, true, directoryAssessment.detail)
+  const fileAssessment = assessFilePermissions(join(f.directory, names[0]!), { trustedRoot: process.cwd() })
+  assert.equal(fileAssessment.private, true, fileAssessment.detail)
   if (process.platform !== 'win32') {
     assert.equal(statSync(f.directory).mode & 0o077, 0, 'capability directory must not be group/world accessible')
     assert.equal(statSync(join(f.directory, names[0]!)).mode & 0o077, 0, 'capability file must not be group/world accessible')
@@ -115,6 +120,31 @@ test('handover_invalidates_the_previous_owner_capability', async (t) => {
   await assert.rejects(() => f.store.verify(old.secret), /authorization_required/)
   const next = await f.store.issue(scope({ writerId: 'writer-new', assignmentId: 'new-owner-assignment' }))
   assert.equal((await f.store.verify(next.secret)).assignmentId, 'new-owner-assignment')
+})
+
+test('capability_store_rejects_an_existing_untrusted_directory', async (t) => {
+  // A directory another local principal can write is part of the authentication trust boundary:
+  // it must be refused before issuance or verification, even if a valid-looking record exists.
+  const directory = mkdtempSync(join(tmpdir(), 'taskflow-unsafe-capability-'))
+  t.after(() => rmSync(directory, { recursive: true, force: true }))
+  // On Windows the worktree directory inherits write grants from the sandbox ACL; on POSIX we
+  // explicitly widen the fixture. Both are real untrusted directories, not simulated flags.
+  if (process.platform !== 'win32') chmodSync(directory, 0o777)
+  const crafted = 'crafted-secret-' + 'k'.repeat(40)
+  writeFileSync(join(directory, createHash('sha256').update(crafted).digest('hex') + '.json'), JSON.stringify({
+    schemaVersion: 1,
+    capabilityId: 'crafted-capability',
+    secretHash: createHash('sha256').update(crafted).digest('hex'),
+    scope: scope(),
+    status: 'active',
+    issuedAt: NOW,
+    expiresAt: null,
+    revokedAt: null,
+  }), { mode: 0o600 })
+  let id = 0
+  const store = new CapabilityStore({ directory, trustedRoot: process.cwd(), clock: { now: () => NOW }, ids: { next: (prefix: string) => prefix + '-' + ++id }, secrets: { nextSecret: () => 'fresh-secret-' + 'm'.repeat(40) } })
+  await assert.rejects(() => store.issue(scope()), /capability directory|permission|private|trust/i)
+  await assert.rejects(() => store.verify(crafted), /capability directory|permission|private|trust|authorization_required/i)
 })
 
 test('implementer_cannot_review_or_verify', async (t) => {

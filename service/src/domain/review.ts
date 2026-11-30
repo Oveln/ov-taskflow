@@ -68,6 +68,19 @@ export function submitReview(workflow: WorkflowState, command: Extract<Command, 
   if (!policy.reviewers.some(line => line.id === assignment.reviewerId) || !independentReviewer(workflow, assignment, currentDelivery(workflow))) reject('authorization_required', 'reviewer must be a configured independent logical line')
   if (command.revisionId !== stamp.revisionId) reject('stale_version', 'review revision is not current')
   if (!evidenceAtLeast(actor.evidenceLevel, command.evidenceLevel)) reject('authorization_required', 'cannot promote evidence provenance')
+  // An approval is terminal for this review assignment. Accepting an approval that still leaves a
+  // fixed finding from this line unverified would make the same-version supplement impossible.
+  if (command.verdict === 'approve') {
+    if (command.findings.length > 0) reject('invalid_request', 'an approval cannot introduce new findings')
+    const resolved = new Set(command.resolutions.map(resolution => resolution.findingId))
+    const unresolved = Object.values(workflow.findings).filter(finding => {
+      if (finding.status !== 'fixed' || finding.fixedInRevisionId !== command.revisionId) return false
+      const originalReview = own(workflow.reviews, finding.reviewId)
+      const originalLine = originalReview ? own(workflow.assignments, originalReview.assignmentId) : undefined
+      return originalLine?.reviewerId === assignment.reviewerId && !resolved.has(finding.findingId)
+    })
+    if (unresolved.length > 0) reject('invalid_request', 'approval requires every fixed finding from this review line to be resolved: ' + unresolved.map(finding => finding.findingId).join(', '))
+  }
   const resolved = new Set<string>()
   for (const resolution of command.resolutions) {
     if (resolved.has(resolution.findingId)) reject('invalid_request', 'duplicate finding resolution')

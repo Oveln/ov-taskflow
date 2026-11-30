@@ -1,5 +1,6 @@
-import type { ProjectSnapshot } from '../contracts/backend.ts'
-import type { Clock, CommandEnvelope, CommandResult, IdSource } from '../contracts/commands.ts'
+import type { GitProjectStore, ProjectSnapshot } from '../contracts/backend.ts'
+import type { Clock, CommandEnvelope, CommandResult, IdSource, VerifiedWorkspace, WorkspaceAction, WorkspacePort } from '../contracts/commands.ts'
+import { workspaceActionSchema, workspaceRoleSchema } from '../contracts/commands.ts'
 import type {
   ActorContext, Assignment, AssignmentState, EvidenceLevel, Feedback, JsonValue, Operation, Role,
   SessionRef, Task, TaskId, VersionStamp, WaitingFor, WorkflowState,
@@ -7,13 +8,14 @@ import type {
 import { actorContextSchema, operationSchema, roleSchema } from '../contracts/model.ts'
 import { boundAssignment, compareTime, digest, own, put, reject, sameSession, stampMatches } from '../domain/review.ts'
 import { currentStamp, deriveWorkflow, factsFromSnapshot } from '../domain/workflow.ts'
-import type { GitProjectStore } from '../contracts/backend.ts'
 import type { CapabilitySecret, CapabilityStore } from '../server/auth.ts'
 
 /**
- * Assignment preparation and acknowledgement. Everything here consumes already-verified actors:
- * a bearer secret is exchanged for an ActorContext by the server boundary, and the assignment
- * records that verified identity. Caller-supplied role/session/evidence strings are never trusted.
+ * Assignment preparation, acknowledgement and feedback continuation.
+ *
+ * All identities are service-derived from the persisted task/workflow and an already-verified
+ * actor. The public helper and the application command path share prepareAssignmentRecord so the
+ * B1 workspace intent, its verified effect and the bound assignment exist in one resumable chain.
  */
 export interface AssignmentPacket {
   assignmentId: string
@@ -44,6 +46,7 @@ export interface ContinuationPacket {
   reviewerId: string | null
   sessionRef: SessionRef | null
   waitingFor: 'harness_dispatch' | 'continuation_unavailable'
+  reason: string | null
   instructions: string
   feedback: Feedback[]
 }
@@ -51,8 +54,9 @@ export interface ContinuationPacket {
 export interface PrepareAssignmentOptions {
   reviewerId?: string | null
   sessionRef?: SessionRef | null
-  workspaceId?: string | null
   evidenceLevel?: EvidenceLevel
+  /** The application command passes its expectedVersion; the public helper has none. */
+  expectedVersion?: VersionStamp | null
 }
 
 export interface AssignmentAck {
@@ -60,23 +64,39 @@ export interface AssignmentAck {
   assignmentId: string
 }
 
-export interface AssignmentService {
-  prepareAssignment(taskId: TaskId, role: Role, actor: ActorContext, options?: PrepareAssignmentOptions): Promise<AssignmentPacket>
-  ackAssignment(input: AssignmentAck, actor: ActorContext): Promise<CommandResult>
-}
-
 export interface AssignmentServiceDeps {
   store: GitProjectStore
   clock: Clock
   ids: IdSource
   capabilities: CapabilityStore
+  workspace: WorkspacePort | null
   execute(envelope: CommandEnvelope, actor: ActorContext): Promise<CommandResult>
+}
+
+export interface AssignmentService {
+  prepareAssignment(taskId: TaskId, role: Role, actor: ActorContext, options?: PrepareAssignmentOptions): Promise<AssignmentPacket>
+  ackAssignment(input: AssignmentAck, actor: ActorContext): Promise<CommandResult>
+}
+
+/** Prepared assignment plus the persisted dispatch and workspace intents. */
+export interface PreparedAssignmentRecord {
+  assignment: Assignment
+  operation: Operation
+  workspaceId: string
+  workspaceOperationId: string
 }
 
 export interface PlannerContext {
   now: string
   nextOperationId(): string
   nextEventId(): string
+}
+
+export interface AssignmentRecordDeps {
+  store: GitProjectStore
+  clock: Clock
+  ids: IdSource
+  workspace: WorkspacePort
 }
 
 interface PrepareInDraftInput {
@@ -86,7 +106,7 @@ interface PrepareInDraftInput {
   role: Role
   reviewerId: string | null
   sessionRef: SessionRef | null
-  workspaceId: string | null
+  workspaceId: string
   evidenceLevel: EvidenceLevel
   stamp: VersionStamp
   requestId: string | null
@@ -94,10 +114,12 @@ interface PrepareInDraftInput {
   reuseOperation?: Operation
 }
 
-interface PreparedAssignment {
+interface PreparedAssignmentInDraft {
   assignment: Assignment
   operation: Operation
   actionId: string
+  workspaceId: string
+  workspaceOperationId: string
 }
 
 const PREPARABLE_PHASE_ROLES: Readonly<Record<string, Role>> = {
@@ -108,8 +130,49 @@ const PREPARABLE_PHASE_ROLES: Readonly<Record<string, Role>> = {
   awaiting_acceptance_material: 'acceptance',
 }
 
+const BLOCKING_CODES: ReadonlySet<string> = new Set(['paused', 'closed_externally', 'stopped', 'conflict', 'uncertain_operation', 'external_change', 'operation_uncertain'])
+
 function dispatchRole(phase: string): Role | null {
   return Object.hasOwn(PREPARABLE_PHASE_ROLES, phase) ? PREPARABLE_PHASE_ROLES[phase]! : null
+}
+
+function payloadObject(operation: Operation): Record<string, JsonValue> | null {
+  const payload = operation.action?.payload
+  return payload !== null && payload !== undefined && typeof payload === 'object' && !Array.isArray(payload) ? payload : null
+}
+
+function payloadRole(operation: Operation): unknown {
+  return payloadObject(operation)?.role
+}
+
+/** Same admission as the existing derived dispatch path: no packet for paused/closed/blocked/moved tasks. */
+export interface DispatchAdmission {
+  allowed: boolean
+  reason: string | null
+  requiredRole: Role | null
+}
+
+export function dispatchAdmission(snapshot: ProjectSnapshot, task: Task, workflow: WorkflowState, role: Role): DispatchAdmission {
+  if (workflow.paused) return { allowed: false, reason: 'task is paused', requiredRole: null }
+  if (task.nativeState !== 'open') return { allowed: false, reason: 'native task is closed', requiredRole: null }
+  if (snapshot.repository.targetRef !== task.target.targetRef || snapshot.repository.baseOid !== task.target.baseOid) {
+    return { allowed: false, reason: 'frozen target/base moved', requiredRole: null }
+  }
+  const projection = deriveWorkflow(task, factsFromSnapshot(snapshot, task, workflow), snapshot.config.workflow)
+  const blocker = projection.blockers.find((entry) => BLOCKING_CODES.has(entry.code))
+  if (blocker) return { allowed: false, reason: 'task is blocked: ' + blocker.code, requiredRole: null }
+  const unresolved = Object.values(snapshot.operations).find((operation) => operation.taskId === task.taskId && (operation.state === 'in_flight' || operation.state === 'uncertain'))
+  if (unresolved) return { allowed: false, reason: 'an operation for this task is unresolved', requiredRole: null }
+  const action = projection.actions.find((candidate) => candidate.kind === 'dispatch_assignment' && payloadRole({ action: candidate } as Operation) === role)
+  if (!action) {
+    const required = dispatchRole(projection.phase)
+    return {
+      allowed: false,
+      reason: 'workflow phase ' + projection.phase + ' does not accept a ' + role + ' assignment' + (required === null ? '' : ' (requires ' + required + ')'),
+      requiredRole: required,
+    }
+  }
+  return { allowed: true, reason: null, requiredRole: role }
 }
 
 function isCoordinator(snapshot: ProjectSnapshot, actor: ActorContext, taskId: TaskId): void {
@@ -133,14 +196,10 @@ function latestSession(workflow: WorkflowState, role: Role, reviewerId: string |
   return candidates.sort((left, right) => compareTime(left.updatedAt, right.updatedAt) || compareTime(left.preparedAt, right.preparedAt)).at(-1)?.sessionRef ?? null
 }
 
-function latestWorkspaceId(workflow: WorkflowState, role: Role, reviewerId: string | null): string | null {
-  const candidates = Object.values(workflow.assignments).filter((assignment) => assignment.role === role && assignment.workspaceId !== undefined && (role !== 'review' || reviewerId === null || assignment.reviewerId === reviewerId))
-  return candidates.sort((left, right) => compareTime(left.updatedAt, right.updatedAt) || compareTime(left.preparedAt, right.preparedAt)).at(-1)?.workspaceId ?? null
-}
-
-function relevantFeedback(workflow: WorkflowState, role: Role): Feedback[] {
+function relevantFeedback(workflow: WorkflowState, role: Role, ids?: readonly string[]): Feedback[] {
+  const wanted = ids === undefined ? null : new Set(ids)
   return Object.values(workflow.feedback)
-    .filter((entry) => entry.targetRole === role)
+    .filter((entry) => entry.targetRole === role && (wanted === null || wanted.has(entry.feedbackId)))
     .sort((left, right) => compareTime(left.createdAt, right.createdAt) || left.feedbackId.localeCompare(right.feedbackId))
 }
 
@@ -163,11 +222,28 @@ function assignmentIdFor(taskKey: string, role: Role, reviewerId: string | null,
   }
 }
 
-function payloadAssignmentId(operation: Operation): string | null {
-  const payload = operation.action?.payload
-  if (payload === null || payload === undefined || typeof payload !== 'object' || Array.isArray(payload)) return null
-  const value = payload.assignmentId
-  return typeof value === 'string' ? value : null
+/** Implementation areas are stable across revisions; other roles bind one area per assignment. */
+function workspaceIdFor(taskKey: string, role: Role, reviewerId: string | null, assignmentId: string): string {
+  const basis = role === 'implement' ? { taskKey, role } : { taskKey, role, reviewerId, assignmentId }
+  return 'workspace-' + digest(basis).slice(0, 32)
+}
+
+function workspaceActionId(assignmentId: string, workspaceId: string): string {
+  return 'workspace-' + digest({ assignmentId, workspaceId }).slice(0, 32)
+}
+
+function workspaceActionFor(task: Task, assignment: Pick<Assignment, 'assignmentId' | 'role' | 'stamp'>, workspaceId: string): WorkspaceAction {
+  if (!assignment.stamp) throw new Error('internal_error: assignment has no version stamp')
+  return workspaceActionSchema.parse({
+    actionId: workspaceActionId(assignment.assignmentId, workspaceId),
+    kind: 'prepare_workspace',
+    stamp: { ...assignment.stamp },
+    payload: { workspaceId, taskId: task.taskId, taskKey: task.taskKey, role: workspaceRoleSchema.parse(assignment.role) },
+  })
+}
+
+function findWorkspaceOperation(operations: Record<string, Operation>, actionId: string): Operation | undefined {
+  return Object.values(operations).find((operation) => operation.action?.kind === 'prepare_workspace' && operation.action.actionId === actionId && operation.state !== 'failed')
 }
 
 function findDispatchOperation(operations: Record<string, Operation>, assignmentId: string, assignment?: Assignment): Operation | undefined {
@@ -175,7 +251,7 @@ function findDispatchOperation(operations: Record<string, Operation>, assignment
     const bound = own(operations, assignment.operationId)
     if (bound) return bound
   }
-  return Object.values(operations).find((operation) => operation.action?.kind === 'dispatch_assignment' && payloadAssignmentId(operation) === assignmentId && operation.state !== 'failed')
+  return Object.values(operations).find((operation) => operation.action?.kind === 'dispatch_assignment' && payloadObject(operation)?.assignmentId === assignmentId && operation.state !== 'failed')
 }
 
 function roleInstructions(role: Role, reviewerId: string | null, snapshot: ProjectSnapshot): string[] {
@@ -191,7 +267,7 @@ function roleInstructions(role: Role, reviewerId: string | null, snapshot: Proje
   return ['instructions: coordinate only; never impersonate a role']
 }
 
-function buildInstructions(task: Task, workflow: WorkflowState, role: Role, reviewerId: string | null, sessionRef: SessionRef | null, stamp: VersionStamp, snapshot: ProjectSnapshot): string {
+function buildInstructions(task: Task, workflow: WorkflowState, role: Role, reviewerId: string | null, sessionRef: SessionRef | null, stamp: VersionStamp, snapshot: ProjectSnapshot, feedbackOverride?: Feedback[]): string {
   const lines = [
     'task ' + task.taskId + ' (' + task.taskKey + '): ' + task.title,
     'requirements:',
@@ -201,7 +277,7 @@ function buildInstructions(task: Task, workflow: WorkflowState, role: Role, revi
     'role: ' + role + (reviewerId === null ? '' : ' line=' + reviewerId),
     'session: ' + (sessionRef === null ? 'awaiting Harness dispatch' : sessionRef.harness + '/' + sessionRef.installation + '/' + sessionRef.session),
   ]
-  const feedback = relevantFeedback(workflow, role)
+  const feedback = feedbackOverride ?? relevantFeedback(workflow, role)
   if (feedback.length > 0) {
     lines.push('feedback (verbatim, source preserved):')
     for (const entry of feedback) lines.push('[' + entry.sourceRef + ' -> ' + entry.targetRole + '] ' + entry.rawText)
@@ -210,7 +286,7 @@ function buildInstructions(task: Task, workflow: WorkflowState, role: Role, revi
   return lines.join('\n')
 }
 
-function preparedWaitingFor(assignment: Assignment): WaitingFor {
+export function assignmentWaitingFor(assignment: Assignment): WaitingFor {
   return assignment.state === 'prepared' || assignment.state === 'accepted' ? 'harness_dispatch' : 'none'
 }
 
@@ -229,7 +305,7 @@ function buildPacket(snapshot: ProjectSnapshot, task: Task, workflow: WorkflowSt
     phase: assignment.state,
     sessionRef: assignment.sessionRef,
     evidenceLevel: assignment.evidenceLevel,
-    waitingFor: preparedWaitingFor(assignment),
+    waitingFor: assignmentWaitingFor(assignment),
     instructions: buildInstructions(task, workflow, assignment.role, assignment.reviewerId ?? null, assignment.sessionRef, stamp, snapshot),
     feedback: relevantFeedback(workflow, assignment.role),
     stamp,
@@ -237,14 +313,56 @@ function buildPacket(snapshot: ProjectSnapshot, task: Task, workflow: WorkflowSt
   }
 }
 
-/**
- * Pure, synchronous planner used inside one Git transaction. It writes the prepared assignment,
- * its planned dispatch intent and the preparation event. It never marks dispatch as done.
- */
-function prepareInDraft(draft: ProjectSnapshot, input: PrepareInDraftInput, context: PlannerContext): PreparedAssignment {
+function candidateMatches(operation: Operation, input: PrepareInDraftInput): boolean {
+  if (operation.action?.kind !== 'dispatch_assignment') return false
+  if (operation.taskId !== input.task.taskId) return false
+  if (payloadRole(operation) !== input.role) return false
+  const payload = payloadObject(operation)
+  if (payload === null) return false
+  if (input.role === 'review' && payload.reviewerId !== input.reviewerId) return false
+  if (payload.assignmentId !== undefined && payload.assignmentId !== input.assignmentId) return false
+  if (payload.sessionRef !== undefined && payload.sessionRef !== null && !sameSession(payload.sessionRef as unknown as SessionRef, input.sessionRef)) return false
+  return stampMatches(operation.stamp, input.stamp)
+}
+
+/** Attach the assignment identity to an already persisted dispatch intent before any execution. */
+function linkDispatchOperation(operation: Operation, assignment: Assignment, input: PrepareInDraftInput, now: string): void {
+  if (operation.action === undefined) return
+  operation.action = {
+    ...operation.action,
+    payload: {
+      ...(payloadObject(operation) ?? {}),
+      taskId: input.task.taskId,
+      taskKey: input.task.taskKey,
+      role: input.role,
+      assignmentId: assignment.assignmentId,
+      reviewerId: input.reviewerId,
+      sessionRef: input.sessionRef,
+      workspaceId: input.workspaceId,
+    },
+  }
+  const frozen = operation.frozenRequest
+  if (frozen !== undefined && frozen !== null && typeof frozen === 'object' && !Array.isArray(frozen)) {
+    operation.frozenRequest = {
+      ...frozen,
+      assignment: { assignmentId: assignment.assignmentId, role: input.role, reviewerId: input.reviewerId, sessionRef: input.sessionRef, workspaceId: input.workspaceId },
+    }
+  }
+  operation.updatedAt = now
+  assignment.operationId = operation.operationId
+}
+
+/** Persist the prepared assignment, its planned dispatch intent and its B1 workspace intent. */
+function prepareInDraft(draft: ProjectSnapshot, input: PrepareInDraftInput, context: PlannerContext): PreparedAssignmentInDraft {
   const existing = own(input.workflow.assignments, input.assignmentId)
-  const existingOperation = findDispatchOperation(draft.operations, input.assignmentId, existing) ?? input.reuseOperation
-  if (existing && existingOperation) return { assignment: existing, operation: existingOperation, actionId: existingOperation.action?.actionId ?? '' }
+  const candidate = input.reuseOperation !== undefined && candidateMatches(input.reuseOperation, input) ? input.reuseOperation : undefined
+  const dispatch = findDispatchOperation(draft.operations, input.assignmentId, existing) ?? candidate
+  const actionId = workspaceActionId(input.assignmentId, input.workspaceId)
+  const workspaceOperation = findWorkspaceOperation(draft.operations, actionId)
+  if (existing && dispatch && workspaceOperation) {
+    linkDispatchOperation(dispatch, existing, input, context.now)
+    return { assignment: existing, operation: dispatch, actionId: dispatch.action?.actionId ?? '', workspaceId: input.workspaceId, workspaceOperationId: workspaceOperation.operationId }
+  }
 
   const now = context.now
   const assignment: Assignment = existing ?? {
@@ -261,23 +379,12 @@ function prepareInDraft(draft: ProjectSnapshot, input: PrepareInDraftInput, cont
     updatedAt: now,
     stamp: { ...input.stamp },
   }
-  if (existing === undefined) {
-    if (input.workspaceId !== null) assignment.workspaceId = input.workspaceId
-    put(input.workflow.assignments, assignment.assignmentId, assignment)
-  }
+  if (existing === undefined) put(input.workflow.assignments, assignment.assignmentId, assignment)
 
-  let operation: Operation | undefined = existingOperation
-  if (!operation) {
-    if (input.reuseOperation !== undefined && own(draft.operations, input.reuseOperation.operationId) !== undefined) {
-      operation = input.reuseOperation
-      assignment.operationId = operation.operationId
-      put(input.workflow.assignments, assignment.assignmentId, assignment)
-    }
-  }
+  let operation = dispatch
   if (!operation) {
     let operationId = context.nextOperationId()
     while (own(draft.operations, operationId)) operationId = context.nextOperationId()
-    const actionId = 'dispatch-' + digest({ assignmentId: assignment.assignmentId, stamp: input.stamp }).slice(0, 32)
     const requestId = input.requestId ?? 'assignment-prepare-' + digest({ assignmentId: assignment.assignmentId, stamp: input.stamp })
     operation = operationSchema.parse({
       operationId,
@@ -286,12 +393,12 @@ function prepareInDraft(draft: ProjectSnapshot, input: PrepareInDraftInput, cont
       taskId: input.task.taskId,
       taskKey: input.task.taskKey,
       action: {
-        actionId,
+        actionId: 'dispatch-' + digest({ assignmentId: assignment.assignmentId, stamp: input.stamp }).slice(0, 32),
         kind: 'dispatch_assignment',
         stamp: { ...input.stamp },
-        payload: { taskId: input.task.taskId, taskKey: input.task.taskKey, role: input.role, assignmentId: assignment.assignmentId, reviewerId: input.reviewerId, sessionRef: input.sessionRef },
+        payload: { taskId: input.task.taskId, taskKey: input.task.taskKey, role: input.role, assignmentId: assignment.assignmentId, reviewerId: input.reviewerId, sessionRef: input.sessionRef, workspaceId: input.workspaceId },
       },
-      frozenRequest: { task: input.task, stamp: input.stamp, sessionRef: input.sessionRef, reviewerId: input.reviewerId, feedback: input.workflow.feedback },
+      frozenRequest: { task: input.task, stamp: input.stamp, sessionRef: input.sessionRef, reviewerId: input.reviewerId, workspaceId: input.workspaceId, feedback: input.workflow.feedback },
       claim: { actorId: input.ownerId, role: input.role, taskId: input.task.taskId },
       lease: null,
       history: [],
@@ -306,37 +413,70 @@ function prepareInDraft(draft: ProjectSnapshot, input: PrepareInDraftInput, cont
       updatedAt: now,
     })
     put(draft.operations, operationId, operation)
-    assignment.operationId = operationId
-    put(input.workflow.assignments, assignment.assignmentId, assignment)
-    const eventId = context.nextEventId()
-    put(draft.events, eventId, {
-      eventId,
-      taskKey: input.task.taskKey,
-      type: 'assignment.prepared',
-      revisionId: input.stamp.revisionId,
-      at: now,
-      payload: { assignmentId: assignment.assignmentId, role: input.role, reviewerId: input.reviewerId, sessionRef: input.sessionRef },
-    })
-    input.workflow.updatedAt = now
+  } else {
+    linkDispatchOperation(operation, assignment, input, now)
   }
-  return { assignment, operation, actionId: operation.action?.actionId ?? '' }
+  assignment.operationId = operation.operationId
+  put(input.workflow.assignments, assignment.assignmentId, assignment)
+
+  let workspaceIntent = workspaceOperation
+  if (!workspaceIntent) {
+    let operationId = context.nextOperationId()
+    while (own(draft.operations, operationId)) operationId = context.nextOperationId()
+    const action = workspaceActionFor(input.task, { assignmentId: assignment.assignmentId, role: input.role, stamp: input.stamp }, input.workspaceId)
+    workspaceIntent = operationSchema.parse({
+      operationId,
+      requestDigest: digest({ requestId: 'workspace-' + action.actionId, workspaceId: input.workspaceId }),
+      requestId: 'workspace-' + action.actionId,
+      taskId: input.task.taskId,
+      taskKey: input.task.taskKey,
+      action,
+      frozenRequest: { task: input.task, stamp: input.stamp, workspaceId: input.workspaceId, role: input.role },
+      claim: { actorId: input.ownerId, role: 'coordinator', taskId: input.task.taskId },
+      lease: null,
+      history: [],
+      completion: 'accepted',
+      stamp: { ...input.stamp },
+      target: { kind: 'task', nativeRef: input.task.backendRef, branchRef: null },
+      state: 'planned',
+      attempts: 0,
+      receipt: null,
+      owner: input.ownerId,
+      createdAt: now,
+      updatedAt: now,
+    })
+    put(draft.operations, operationId, workspaceIntent)
+  }
+
+  const eventId = context.nextEventId()
+  put(draft.events, eventId, {
+    eventId,
+    taskKey: input.task.taskKey,
+    type: 'assignment.prepared',
+    revisionId: input.stamp.revisionId,
+    at: now,
+    payload: { assignmentId: assignment.assignmentId, role: input.role, reviewerId: input.reviewerId, sessionRef: input.sessionRef, workspaceId: input.workspaceId, operationId: operation.operationId, workspaceOperationId: workspaceIntent.operationId },
+  })
+  input.workflow.updatedAt = now
+  return { assignment, operation, actionId: operation.action?.actionId ?? '', workspaceId: input.workspaceId, workspaceOperationId: workspaceIntent.operationId }
 }
 
 interface PreparedContext {
   stamp: VersionStamp
   reviewerId: string | null
   sessionRef: SessionRef | null
-  workspaceId: string | null
   evidenceLevel: EvidenceLevel
   assignmentId: string
+  workspaceId: string
 }
 
 function prepareContext(snapshot: ProjectSnapshot, task: Task, workflow: WorkflowState, role: Role, options: PrepareAssignmentOptions): PreparedContext {
-  const facts = factsFromSnapshot(snapshot, task, workflow)
-  const stamp = currentStamp(task, facts)
-  const phase = deriveWorkflow(task, facts, snapshot.config.workflow).phase
-  const required = dispatchRole(phase)
-  if (required !== role) reject('stale_version', 'workflow phase ' + phase + ' does not accept a ' + role + ' assignment')
+  const admission = dispatchAdmission(snapshot, task, workflow, role)
+  if (!admission.allowed) reject('stale_version', admission.reason ?? 'workflow does not accept this assignment')
+  const stamp = currentStamp(task, factsFromSnapshot(snapshot, task, workflow))
+  if (options.expectedVersion !== undefined && options.expectedVersion !== null && Object.keys(stamp).some((key) => options.expectedVersion![key as keyof VersionStamp] !== stamp[key as keyof VersionStamp])) {
+    reject('stale_version', 'assignment preparation does not match current inputs')
+  }
   const reviewerId = options.reviewerId ?? null
   if (role === 'review') {
     if (reviewerId === null || !snapshot.config.workflow.reviewers.some((line) => line.id === reviewerId)) reject('invalid_request', 'review preparation requires a configured reviewer line')
@@ -344,10 +484,10 @@ function prepareContext(snapshot: ProjectSnapshot, task: Task, workflow: Workflo
     reject('invalid_request', 'only review assignments select a reviewer line')
   }
   const sessionRef = options.sessionRef !== undefined ? options.sessionRef : latestSession(workflow, role, reviewerId)
-  const workspaceId = options.workspaceId !== undefined ? options.workspaceId : latestWorkspaceId(workflow, role, reviewerId)
   const evidenceLevel = options.evidenceLevel ?? 'assignment-scoped'
   const assignmentId = assignmentIdFor(task.taskKey, role, reviewerId, stamp, workflow.assignments)
-  return { stamp, reviewerId, sessionRef, workspaceId, evidenceLevel, assignmentId }
+  const workspaceId = workspaceIdFor(task.taskKey, role, reviewerId, assignmentId)
+  return { stamp, reviewerId, sessionRef, evidenceLevel, assignmentId, workspaceId }
 }
 
 function requireTaskWorkflow(snapshot: ProjectSnapshot, taskId: TaskId): { task: Task; workflow: WorkflowState } {
@@ -366,7 +506,6 @@ function authorizeBoundActor(snapshot: ProjectSnapshot, workflow: WorkflowState,
   if (!actor.scopes.includes('*') && !actor.scopes.includes('project:' + snapshot.project.projectId) && !actor.scopes.includes('task:' + task.taskId)) {
     reject('authorization_required', 'actor lacks project or task scope')
   }
-  // The caller's command session is a claim; it must agree with the verified capability session.
   if (!sameNullableSession(commandSession, actor.sessionRef)) reject('authorization_required', 'caller session does not match the verified actor session')
   const bound = boundAssignment(workflow, actor, assignment.role, stamp, { states, allowUnboundSession: true })
   if (bound.assignmentId !== assignment.assignmentId || bound.taskKey !== task.taskKey) reject('authorization_required', 'actor is bound to a different assignment')
@@ -380,46 +519,111 @@ function authorizeCoordinatorAssignment(snapshot: ProjectSnapshot, actorInput: A
   return parsed.data
 }
 
-/** Command planner for assignment.transition; mutates the transaction draft and returns result data. */
+/** Shared preparation record: plan the persisted intents, run workspace effects, bind the area. */
+export async function prepareAssignmentRecord(deps: AssignmentRecordDeps, taskId: TaskId, role: Role, actorInput: ActorContext, options: PrepareAssignmentOptions = {}): Promise<PreparedAssignmentRecord> {
+  const snapshot = await deps.store.read()
+  const { task, workflow } = requireTaskWorkflow(snapshot, taskId)
+  const actor = authorizeCoordinatorAssignment(snapshot, actorInput, taskId)
+  const prepared = prepareContext(snapshot, task, workflow, role, options)
+  const existing = own(workflow.assignments, prepared.assignmentId)
+  const existingDispatch = findDispatchOperation(snapshot.operations, prepared.assignmentId, existing)
+  const actionId = workspaceActionId(prepared.assignmentId, prepared.workspaceId)
+  const existingWorkspace = findWorkspaceOperation(snapshot.operations, actionId)
+  if (existing === undefined || existingDispatch === undefined || existingWorkspace === undefined) {
+    await deps.store.transact(snapshot.tip, (draft) => {
+      const current = requireTaskWorkflow(draft, taskId)
+      const admission = dispatchAdmission(draft, current.task, current.workflow, role)
+      if (!admission.allowed) reject('stale_version', admission.reason ?? 'workflow does not accept this assignment')
+      return prepareInDraft(draft, {
+        task: current.task, workflow: current.workflow,
+        assignmentId: prepared.assignmentId,
+        role,
+        reviewerId: prepared.reviewerId,
+        sessionRef: prepared.sessionRef,
+        workspaceId: prepared.workspaceId,
+        evidenceLevel: prepared.evidenceLevel,
+        stamp: prepared.stamp,
+        requestId: null,
+        ownerId: actor.principalId,
+      }, { now: deps.clock.now(), nextOperationId: () => deps.ids.next('operation'), nextEventId: () => deps.ids.next('event') })
+    })
+  }
+
+  let after = await deps.store.read()
+  let assignment = own(requireTaskWorkflow(after, taskId).workflow.assignments, prepared.assignmentId)
+  if (!assignment) reject('internal_error', 'prepared assignment was not persisted')
+  const workspaceId = assignment.workspaceId ?? prepared.workspaceId
+  if (assignment.workspaceId === undefined) await completeAssignmentWorkspace(deps, taskId, prepared.assignmentId)
+  after = await deps.store.read()
+  const final = requireTaskWorkflow(after, taskId)
+  assignment = own(final.workflow.assignments, prepared.assignmentId)
+  if (!assignment?.workspaceId) reject('internal_error', 'prepared assignment was not bound to its workspace')
+  const dispatch = findDispatchOperation(after.operations, prepared.assignmentId, assignment)
+  if (!dispatch) reject('internal_error', 'prepared dispatch intent was not persisted')
+  const workspaceOperation = findWorkspaceOperation(after.operations, workspaceActionId(prepared.assignmentId, assignment.workspaceId))
+  if (!workspaceOperation) reject('internal_error', 'prepared workspace intent was not persisted')
+  return { assignment, operation: dispatch, workspaceId: assignment.workspaceId ?? workspaceId, workspaceOperationId: workspaceOperation.operationId }
+}
+
+/** Run the B1 workspace effect outside the store transaction, then bind and confirm it atomically. */
+export async function completeAssignmentWorkspace(deps: AssignmentRecordDeps, taskId: TaskId, assignmentId: string): Promise<{ workspaceId: string; operationId: string }> {
+  let snapshot = await deps.store.read()
+  let { task, workflow } = requireTaskWorkflow(snapshot, taskId)
+  let assignment = own(workflow.assignments, assignmentId)
+  if (!assignment) reject('not_found', 'assignment not found')
+  const stamp = currentStamp(task, factsFromSnapshot(snapshot, task, workflow))
+  if (!stampMatches(assignment.stamp, stamp, assignment.role === 'review' || assignment.role === 'acceptance')) reject('stale_version', 'assignment inputs moved before workspace binding')
+  const admission = dispatchAdmission(snapshot, task, workflow, assignment.role)
+  if (!admission.allowed) reject('stale_version', admission.reason ?? 'workflow does not accept this assignment')
+  const workspaceId = assignment.workspaceId ?? workspaceIdFor(task.taskKey, assignment.role, assignment.reviewerId ?? null, assignment.assignmentId)
+  const action = workspaceActionFor(task, assignment, workspaceId)
+  const actionId = workspaceActionId(assignment.assignmentId, workspaceId)
+  const existingWorkspace = findWorkspaceOperation(snapshot.operations, actionId)
+  if (!existingWorkspace) reject('internal_error', 'workspace intent is missing; prepare must persist it first')
+  if (assignment.workspaceId !== undefined) return { workspaceId: assignment.workspaceId, operationId: existingWorkspace.operationId }
+
+  const area: VerifiedWorkspace = await deps.workspace.ensure(action)
+  if (area.workspaceId !== workspaceId || area.taskId !== task.taskId || area.taskKey !== task.taskKey || area.role !== assignment.role) {
+    reject('workspace_conflict', 'verified workspace does not match the prepared assignment')
+  }
+  if (!stampMatches(area.stamp, assignment.stamp!, assignment.role === 'review' || assignment.role === 'acceptance')) reject('workspace_conflict', 'verified workspace is not at the assignment version')
+
+  snapshot = await deps.store.read()
+  const bound = await deps.store.transact(snapshot.tip, (draft) => {
+    const current = requireTaskWorkflow(draft, taskId)
+    const next = own(current.workflow.assignments, assignmentId)
+    if (!next) reject('not_found', 'assignment disappeared during binding')
+    const now = deps.clock.now()
+    const currentStampValue = currentStamp(current.task, factsFromSnapshot(draft, current.task, current.workflow))
+    if (!stampMatches(next.stamp, currentStampValue, next.role === 'review' || next.role === 'acceptance')) reject('stale_version', 'assignment moved during workspace binding')
+    const recheck = dispatchAdmission(draft, current.task, current.workflow, next.role)
+    if (!recheck.allowed) reject('stale_version', recheck.reason ?? 'workflow does not accept this assignment')
+    next.workspaceId = workspaceId
+    next.updatedAt = now
+    const intent = findWorkspaceOperation(draft.operations, actionId)
+    if (!intent) reject('internal_error', 'workspace intent disappeared during binding')
+    intent.state = 'confirmed'
+    intent.attempts = 1
+    intent.lease = null
+    intent.receipt = { status: 'confirmed', evidence: { source: 'git', detail: 'B1 role workspace verified and bound', evidenceLevel: 'operator-attested', observedAt: now } }
+    intent.updatedAt = now
+    const eventId = deps.ids.next('event')
+    put(draft.events, eventId, { eventId, taskKey: current.task.taskKey, type: 'assignment.workspace_bound', revisionId: next.stamp?.revisionId ?? null, at: now, payload: { assignmentId, workspaceId, operationId: intent.operationId } })
+    return { workspaceId, operationId: intent.operationId }
+  })
+  return bound.value
+}
+
+/** Command planner for assignment.transition (ack/start/resume/fail/cancel). Prepare is record-level. */
 export function planAssignmentCommand(draft: ProjectSnapshot, envelope: CommandEnvelope, actorInput: ActorContext, context: PlannerContext): JsonValue {
   const command = envelope.command
   if (command.kind !== 'assignment.transition') reject('invalid_request', 'assignment planner received another command')
+  if (command.action === 'prepare') reject('invalid_request', 'assignment preparation must use the assignment preparation port')
   const { task, workflow } = requireTaskWorkflow(draft, command.taskId)
   const stamp = currentStamp(task, factsFromSnapshot(draft, task, workflow))
   if (!envelope.expectedVersion || Object.keys(stamp).some((key) => envelope.expectedVersion![key as keyof VersionStamp] !== stamp[key as keyof VersionStamp])) {
     reject('stale_version', 'assignment command does not match current inputs')
   }
-
-  if (command.action === 'prepare') {
-    const actor = authorizeCoordinatorAssignment(draft, actorInput, command.taskId)
-    const role = roleSchema.parse(command.role)
-    const prepared = prepareContext(draft, task, workflow, role, { reviewerId: command.reviewerId, sessionRef: command.sessionRef })
-    const plan = prepareInDraft(draft, {
-      task, workflow,
-      assignmentId: prepared.assignmentId,
-      role,
-      reviewerId: prepared.reviewerId,
-      sessionRef: prepared.sessionRef,
-      workspaceId: prepared.workspaceId,
-      evidenceLevel: prepared.evidenceLevel,
-      stamp: prepared.stamp,
-      requestId: envelope.requestId,
-      ownerId: actor.principalId,
-    }, context)
-    return {
-      assignmentId: plan.assignment.assignmentId,
-      operationId: plan.operation.operationId,
-      actionId: plan.actionId,
-      phase: plan.assignment.state,
-      role: plan.assignment.role,
-      reviewerId: plan.assignment.reviewerId ?? null,
-      sessionRef: plan.assignment.sessionRef,
-      evidenceLevel: plan.assignment.evidenceLevel,
-      waitingFor: preparedWaitingFor(plan.assignment),
-      dispatched: false,
-    }
-  }
-
   if (command.assignmentId === null) reject('invalid_request', 'assignment.transition requires the assignmentId')
   const assignment = own(workflow.assignments, command.assignmentId)
   if (!assignment) reject('not_found', 'assignment not found')
@@ -441,15 +645,15 @@ export function planAssignmentCommand(draft: ProjectSnapshot, envelope: CommandE
     : command.action === 'fail' ? ['prepared', 'accepted', 'running'] : ['accepted', 'running']
   const actor = authorizeBoundActor(draft, workflow, actorInput, assignment, task, stamp, command.sessionRef, actionStates)
   if (command.role !== assignment.role) reject('authorization_required', 'caller role does not match the persisted assignment')
-  const waitingFor: WaitingFor = 'none'
 
   if (command.action === 'ack') {
     if (assignment.state !== 'prepared') reject('stale_version', 'only a prepared assignment can be acknowledged')
+    if (assignment.workspaceId === undefined) reject('continuation_unavailable', 'assignment has no verified workspace yet; prepare must complete first')
     assignment.state = 'accepted'
     if (assignment.sessionRef === null && actor.sessionRef !== null) assignment.sessionRef = actor.sessionRef
     assignment.updatedAt = now
     emitAssignmentEvent(draft, task.taskKey, 'assignment.accepted', stamp, now, { assignmentId: assignment.assignmentId, actorId: actor.principalId, evidenceLevel: assignment.evidenceLevel }, context)
-    return { assignmentId: assignment.assignmentId, phase: assignment.state, evidenceLevel: assignment.evidenceLevel, sessionRef: assignment.sessionRef, waitingFor }
+    return { assignmentId: assignment.assignmentId, phase: assignment.state, evidenceLevel: assignment.evidenceLevel, sessionRef: assignment.sessionRef, waitingFor: 'none' }
   }
 
   if (command.action === 'start' || command.action === 'resume') {
@@ -457,14 +661,7 @@ export function planAssignmentCommand(draft: ProjectSnapshot, envelope: CommandE
     const resumed = command.action === 'resume'
     const signal: 'continuation_unavailable' | 'harness_dispatch' = resumed && assignment.sessionRef === null ? 'continuation_unavailable' : 'harness_dispatch'
     emitAssignmentEvent(draft, task.taskKey, signal === 'continuation_unavailable' ? 'assignment.continuation_unavailable' : 'assignment.dispatch_required', stamp, now, { assignmentId: assignment.assignmentId, actorId: actor.principalId, waitingFor: signal }, context)
-    return {
-      assignmentId: assignment.assignmentId,
-      phase: assignment.state,
-      dispatched: false,
-      waitingFor: signal,
-      evidenceLevel: assignment.evidenceLevel,
-      sessionRef: assignment.sessionRef,
-    }
+    return { assignmentId: assignment.assignmentId, phase: assignment.state, dispatched: false, waitingFor: signal, evidenceLevel: assignment.evidenceLevel, sessionRef: assignment.sessionRef }
   }
 
   if (command.action === 'fail') {
@@ -487,8 +684,9 @@ function emitAssignmentEvent(draft: ProjectSnapshot, taskKey: string, type: stri
 }
 
 /**
- * Feedback continuation: preserve the verbatim source, deduplicate by durable source identity and
- * prepare a packet for the original role session only. No agent loop is created here.
+ * Feedback continuation: preserve the verbatim source, never alias another role's intent and route
+ * only to the original role session. A role that the current phase cannot dispatch gets an explicit
+ * blocked continuation; no operation is created in that case.
  */
 export function planFeedbackContinuation(draft: ProjectSnapshot, command: Extract<CommandEnvelope['command'], { kind: 'feedback' }>, context: PlannerContext, candidates: readonly Operation[] = []): ContinuationPacket {
   const { task, workflow } = requireTaskWorkflow(draft, command.taskId)
@@ -496,40 +694,37 @@ export function planFeedbackContinuation(draft: ProjectSnapshot, command: Extrac
   const feedback = relevantFeedback(workflow, role)
   const latest = latestRoleAssignment(workflow, role, null)
   const reviewerId = role === 'review' ? latest?.reviewerId ?? null : null
-  const unavailable = (): ContinuationPacket => {
-    if (!workflow.blockers.some((blocker) => blocker.code === 'continuation_unavailable')) {
-      workflow.blockers.push({ code: 'continuation_unavailable', detail: 'no original ' + role + ' session is bound; the host must dispatch a new session instead of resuming the old one' })
+  const unavailable = (sessionRef: SessionRef | null, reason: string, block: boolean): ContinuationPacket => {
+    if (block && !workflow.blockers.some((blocker) => blocker.code === 'continuation_unavailable')) {
+      workflow.blockers.push({ code: 'continuation_unavailable', detail: reason })
       workflow.updatedAt = context.now
     }
     return {
-      assignmentId: null,
-      operationId: null,
-      actionId: null,
-      role,
-      reviewerId,
-      sessionRef: null,
-      waitingFor: 'continuation_unavailable',
-      instructions: buildInstructions(task, workflow, role, reviewerId, null, currentStamp(task, factsFromSnapshot(draft, task, workflow)), draft),
+      assignmentId: null, operationId: null, actionId: null, role, reviewerId, sessionRef,
+      waitingFor: 'continuation_unavailable', reason,
+      instructions: buildInstructions(task, workflow, role, reviewerId, sessionRef, commandStamp(draft, task), draft),
       feedback,
     }
   }
-  if (latest === undefined || latest.sessionRef === null) return unavailable()
-  if (role === 'review' && (reviewerId === null || !draft.config.workflow.reviewers.some((line) => line.id === reviewerId))) return unavailable()
+  if (latest === undefined || latest.sessionRef === null) return unavailable(null, 'no original ' + role + ' session is bound; the host must dispatch a new session instead of resuming the old one', true)
+  if (role === 'review' && (reviewerId === null || !draft.config.workflow.reviewers.some((line) => line.id === reviewerId))) return unavailable(latest.sessionRef, 'no configured original review line is bound to this session', true)
+  const admission = dispatchAdmission(draft, task, workflow, role)
+  if (!admission.allowed) return unavailable(latest.sessionRef, admission.reason ?? 'the workflow phase does not dispatch this role now', false)
 
   const stamp = currentStamp(task, factsFromSnapshot(draft, task, workflow))
   const assignmentId = assignmentIdFor(task.taskKey, role, reviewerId, stamp, workflow.assignments)
-  const reuseOperation = candidates.find((operation) => operation.action?.kind === 'dispatch_assignment' && operation.state === 'planned' && operation.taskId === task.taskId && stampMatches(operation.stamp, stamp))
-  const plan = prepareInDraft(draft, {
-    task, workflow, assignmentId, role,
-    reviewerId,
+  const workspaceId = workspaceIdFor(task.taskKey, role, reviewerId, assignmentId)
+  const input: PrepareInDraftInput = {
+    task, workflow, assignmentId, role, reviewerId,
     sessionRef: latest.sessionRef,
-    workspaceId: latest.workspaceId ?? null,
+    workspaceId,
     evidenceLevel: latest.evidenceLevel,
     stamp,
     requestId: null,
     ownerId: latest.principalId ?? 'assignment:' + assignmentId,
-    reuseOperation,
-  }, context)
+  }
+  const reuseOperation = candidates.find((operation) => candidateMatches(operation, input))
+  const plan = prepareInDraft(draft, { ...input, reuseOperation }, context)
   return {
     assignmentId: plan.assignment.assignmentId,
     operationId: plan.operation.operationId,
@@ -538,9 +733,64 @@ export function planFeedbackContinuation(draft: ProjectSnapshot, command: Extrac
     reviewerId,
     sessionRef: plan.assignment.sessionRef,
     waitingFor: 'harness_dispatch',
+    reason: null,
     instructions: buildInstructions(task, workflow, role, reviewerId, plan.assignment.sessionRef, stamp, draft),
     feedback,
   }
+}
+
+function commandStamp(snapshot: ProjectSnapshot, task: Task): VersionStamp {
+  const workflow = own(snapshot.workflows, task.taskKey)!
+  return currentStamp(task, factsFromSnapshot(snapshot, task, workflow))
+}
+
+/** Replay a saved source identity. It reads only persisted entities and allocates no identifiers. */
+export function replayFeedbackContinuation(snapshot: ProjectSnapshot, entry: Feedback): ContinuationPacket {
+  const mapping = entry.continuation
+  const workflow = own(snapshot.workflows, entry.taskKey)
+  const task = Object.values(snapshot.localTasks).find((candidate) => candidate.taskKey === entry.taskKey)
+  if (!workflow || !task) reject('invalid_config', 'feedback continuation task or workflow is missing')
+  const selected = mapping === undefined ? relevantFeedback(workflow, entry.targetRole) : relevantFeedback(workflow, entry.targetRole, mapping.feedbackIds)
+  const stamp = commandStamp(snapshot, task)
+  if (mapping === undefined) {
+    return {
+      assignmentId: null, operationId: null, actionId: null, role: entry.targetRole, reviewerId: null, sessionRef: null,
+      waitingFor: 'continuation_unavailable', reason: 'legacy feedback has no saved continuation', feedback: selected,
+      instructions: buildInstructions(task, workflow, entry.targetRole, null, null, stamp, snapshot, selected),
+    }
+  }
+  if (mapping.assignmentId === null) {
+    return {
+      assignmentId: null, operationId: null, actionId: null, role: mapping.role, reviewerId: mapping.reviewerId, sessionRef: mapping.sessionRef,
+      waitingFor: mapping.waitingFor, reason: mapping.reason, feedback: selected,
+      instructions: buildInstructions(task, workflow, mapping.role, mapping.reviewerId, mapping.sessionRef, stamp, snapshot, selected),
+    }
+  }
+  const assignment = own(workflow.assignments, mapping.assignmentId)
+  if (!assignment) reject('invalid_config', 'saved feedback continuation assignment is missing')
+  const operation = mapping.operationId === null ? undefined : own(snapshot.operations, mapping.operationId)
+  if (!operation) reject('invalid_config', 'saved feedback continuation operation is missing')
+  const assignmentStamp = assignment.stamp ?? stamp
+  return {
+    assignmentId: mapping.assignmentId,
+    operationId: operation.operationId,
+    actionId: mapping.actionId ?? operation.action?.actionId ?? null,
+    role: mapping.role,
+    reviewerId: mapping.reviewerId,
+    sessionRef: mapping.sessionRef ?? assignment.sessionRef,
+    waitingFor: mapping.waitingFor,
+    reason: mapping.reason,
+    feedback: selected,
+    instructions: buildInstructions(task, workflow, mapping.role, mapping.reviewerId, mapping.sessionRef ?? assignment.sessionRef, assignmentStamp, snapshot, selected),
+  }
+}
+
+export function workspacePortOf(value: unknown): WorkspacePort | null {
+  if (value === null || typeof value !== 'object') return null
+  const candidate = value as Partial<WorkspacePort>
+  return typeof candidate.ensure === 'function' && typeof candidate.verify === 'function' && typeof candidate.attach === 'function'
+    ? candidate as WorkspacePort
+    : null
 }
 
 export function createAssignmentService(deps: AssignmentServiceDeps): AssignmentService {
@@ -548,43 +798,21 @@ export function createAssignmentService(deps: AssignmentServiceDeps): Assignment
     async prepareAssignment(taskId, roleInput, actorInput, options = {}) {
       const actorParsed = actorContextSchema.safeParse(actorInput)
       if (!actorParsed.success) reject('authorization_required', 'unsupported actor context')
-      const actor = actorParsed.data
       const role = roleSchema.parse(roleInput)
-      const snapshot = await deps.store.read()
-      const { task, workflow } = requireTaskWorkflow(snapshot, taskId)
-      isCoordinator(snapshot, actor, taskId)
-      const prepared = prepareContext(snapshot, task, workflow, role, options)
-      const existing = own(workflow.assignments, prepared.assignmentId)
-      const existingOperation = findDispatchOperation(snapshot.operations, prepared.assignmentId, existing)
-      if (existing === undefined || existingOperation === undefined) {
-        await deps.store.transact(snapshot.tip, (draft) => {
-          const current = requireTaskWorkflow(draft, taskId)
-          return prepareInDraft(draft, {
-            task: current.task, workflow: current.workflow,
-            assignmentId: prepared.assignmentId,
-            role,
-            reviewerId: prepared.reviewerId,
-            sessionRef: prepared.sessionRef,
-            workspaceId: prepared.workspaceId,
-            evidenceLevel: prepared.evidenceLevel,
-            stamp: prepared.stamp,
-            requestId: null,
-            ownerId: actor.principalId,
-          }, { now: deps.clock.now(), nextOperationId: () => deps.ids.next('operation'), nextEventId: () => deps.ids.next('event') })
-        })
-      }
+      if (deps.workspace === null) reject('capability_missing', 'verified workspace service is unavailable')
+      const record = await prepareAssignmentRecord({ store: deps.store, clock: deps.clock, ids: deps.ids, workspace: deps.workspace }, taskId, role, actorParsed.data, options)
       const after = await deps.store.read()
-      const afterTask = requireTaskWorkflow(after, taskId)
-      const assignment = own(afterTask.workflow.assignments, prepared.assignmentId)
-      if (!assignment) reject('internal_error', 'prepared assignment was not persisted')
-      const operation = findDispatchOperation(after.operations, prepared.assignmentId, assignment)
-      if (!operation) reject('internal_error', 'prepared dispatch intent was not persisted')
+      const final = requireTaskWorkflow(after, taskId)
+      const assignment = own(final.workflow.assignments, record.assignment.assignmentId)
+      if (!assignment) reject('internal_error', 'prepared assignment disappeared')
+      const operation = findDispatchOperation(after.operations, assignment.assignmentId, assignment)
+      if (!operation) reject('internal_error', 'prepared dispatch intent disappeared')
       let capability: CapabilitySecret | null = null
       if (!(await deps.capabilities.hasActiveForAssignment(assignment.assignmentId))) {
         capability = await deps.capabilities.issue({
           projectId: after.project.projectId,
-          taskId: afterTask.task.taskId,
-          taskKey: afterTask.task.taskKey,
+          taskId: final.task.taskId,
+          taskKey: final.task.taskKey,
           role: assignment.role,
           assignmentId: assignment.assignmentId,
           principalId: assignment.principalId ?? ('actor:' + assignment.assignmentId),
@@ -592,11 +820,11 @@ export function createAssignmentService(deps: AssignmentServiceDeps): Assignment
           writerId: after.project.writerId,
           sessionRef: assignment.sessionRef,
           evidenceLevel: assignment.evidenceLevel,
-          stamp: assignment.stamp ?? prepared.stamp,
+          stamp: assignment.stamp ?? record.assignment.stamp!,
           expiresAt: null,
         })
       }
-      return buildPacket(after, afterTask.task, afterTask.workflow, assignment, operation, capability)
+      return buildPacket(after, final.task, final.workflow, assignment, operation, capability)
     },
 
     async ackAssignment(input, actorInput) {
@@ -612,19 +840,9 @@ export function createAssignmentService(deps: AssignmentServiceDeps): Assignment
         schemaVersion: 1,
         requestId: 'assignment-ack-' + digest({ taskId: input.taskId, assignmentId: input.assignmentId, principal }),
         expectedVersion: stamp,
-        command: {
-          kind: 'assignment.transition',
-          action: 'ack',
-          taskId: input.taskId,
-          assignmentId: input.assignmentId,
-          reviewerId: null,
-          role: assignment.role,
-          sessionRef: session,
-          reason: null,
-        },
+        command: { kind: 'assignment.transition', action: 'ack', taskId: input.taskId, assignmentId: input.assignmentId, reviewerId: null, role: assignment.role, sessionRef: session, reason: null },
       }
       return deps.execute(envelope, actorInput)
     },
   }
 }
-

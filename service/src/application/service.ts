@@ -4,7 +4,9 @@ import type { ProjectSnapshot } from '../contracts/backend.ts'
 import type { ActorContext, JsonValue, Operation, Task, Transition, WorkflowState } from '../contracts/model.ts'
 import { actorContextSchema, taskSchema, workflowStateSchema } from '../contracts/model.ts'
 import type { ContinuationPacket } from './assignments.ts'
-import { planAssignmentCommand, planFeedbackContinuation } from './assignments.ts'
+import {
+  assignmentWaitingFor, planAssignmentCommand, planFeedbackContinuation, prepareAssignmentRecord, replayFeedbackContinuation, workspacePortOf,
+} from './assignments.ts'
 import { LocalTaskBackend } from '../backends/local/index.ts'
 import { decide } from '../domain/decisions.ts'
 import { boundAssignment, BusinessError, digest, own, put, reject } from '../domain/review.ts'
@@ -48,6 +50,60 @@ export function createApplication(deps: ApplicationDeps): Application {
     if (command.head !== undefined && command.head !== area.head || command.branch !== undefined && command.branch !== area.branch || command.baseOid !== undefined && command.baseOid !== task.target.baseOid || command.targetRef !== undefined && command.targetRef !== task.target.targetRef) reject('stale_version', 'caller delivery claims differ from actual clean workspace Git facts')
     return { ...envelope, command: { ...command, revisionId: command.revisionId ?? deps.ids.next('revision'), branch: area.branch, head: area.head, baseOid: task.target.baseOid, targetRef: task.target.targetRef } }
   }
+  async function executeAssignmentPrepare(
+    envelope: CommandEnvelope,
+    actor: ActorContext,
+    command: Extract<CommandEnvelope['command'], { kind: 'assignment.transition' }>,
+    key: string,
+    requestDigestValue: string,
+  ): Promise<CommandResult> {
+    const workspace = workspacePortOf(deps.workspace)
+    if (workspace === null) return failure('capability_missing', 'verified workspace service is unavailable')
+    const prepared = await prepareAssignmentRecord({ store: deps.store, clock: deps.clock, ids: deps.ids, workspace }, command.taskId, command.role, actor, {
+      reviewerId: command.reviewerId,
+      sessionRef: command.sessionRef,
+      expectedVersion: envelope.expectedVersion,
+    })
+    const snapshot = await deps.store.read()
+    const task = own(snapshot.localTasks, String(command.taskId))
+    if (!task) return failure('not_found', 'task not found')
+    const transaction = await deps.store.transact(snapshot.tip, draft => {
+      const currentTask = own(draft.localTasks, String(command.taskId))
+      const workflow = currentTask === undefined ? undefined : own(draft.workflows, currentTask.taskKey)
+      if (!currentTask || !workflow) throw new Error('domain_task_missing')
+      const now = deps.clock.now()
+      let operationId = deps.ids.next('operation')
+      while (own(draft.operations, operationId)) operationId = deps.ids.next('operation')
+      put(draft.operations, operationId, {
+        operationId, requestDigest: requestDigestValue, requestId: envelope.requestId, taskId: currentTask.taskId, taskKey: currentTask.taskKey,
+        stamp: { ...workflow.stamp }, target: { kind: 'task', nativeRef: currentTask.backendRef, branchRef: null },
+        state: 'confirmed', completion: 'completed', attempts: 1,
+        receipt: { status: 'confirmed', evidence: { source: 'git', detail: 'Assignment preparation, workspace binding and dispatch intent committed', evidenceLevel: 'operator-attested', observedAt: now } },
+        owner: actor.principalId, createdAt: now, updatedAt: now,
+      })
+      const data = {
+        taskId: currentTask.taskId,
+        assignmentId: prepared.assignment.assignmentId,
+        operationId: prepared.operation.operationId,
+        actionId: prepared.operation.action?.actionId ?? null,
+        phase: prepared.assignment.state,
+        role: prepared.assignment.role,
+        reviewerId: prepared.assignment.reviewerId ?? null,
+        sessionRef: prepared.assignment.sessionRef,
+        workspaceId: prepared.workspaceId,
+        workspaceReady: true,
+        evidenceLevel: prepared.assignment.evidenceLevel,
+        waitingFor: assignmentWaitingFor(prepared.assignment),
+      }
+      const queried = projectQuery(draft, { kind: 'status', taskId: currentTask.taskId, cursor: null, limit: 10 }, actor)
+      if (!queried.ok) throw new Error('accepted_task_projection_failed')
+      const result: CommandResult = { ok: true, data: data as unknown as JsonValue, projection: queried.projection }
+      put(draft.requests, key, { requestId: envelope.requestId, digest: requestDigestValue, actorId: actor.principalId, taskId: currentTask.taskId, operationId, operationIds: [prepared.operation.operationId], result })
+      return result
+    })
+    return transaction.value
+  }
+
   async function execute(input: CommandEnvelope, actorInput: ActorContext): Promise<CommandResult> {
     const rawKind: unknown = input?.command?.kind
     const parsed = commandEnvelopeSchema.safeParse(input)
@@ -71,11 +127,16 @@ export function createApplication(deps: ApplicationDeps): Application {
           if (noChange.entityChanges.length === 0) {
             const result = projectQuery(snapshot, { kind: 'status', taskId: command.taskId, cursor: null, limit: 10 }, actor)
             if (!result.ok) return result
-            // A replayed source still returns the original continuation identity; nothing is re-applied.
-            const continuation = planFeedbackContinuation(structuredClone(snapshot), command, { now: deps.clock.now(), nextOperationId: () => deps.ids.next('operation'), nextEventId: () => deps.ids.next('event') })
+            // A replayed source reads its saved continuation identity; it never re-plans or allocates.
+            const saved = Object.values(workflow.feedback).find(feedback => feedback.sourceRef === command.sourceRef)
+            if (!saved) return failure('invalid_config', 'saved feedback source disappeared')
+            const continuation = replayFeedbackContinuation(snapshot, saved)
             return { ok: true, data: { taskId: command.taskId, duplicateSource: true, continuation, operationIds: [] } as unknown as JsonValue, projection: result.projection }
           }
         }
+      }
+      if (command.kind === 'assignment.transition' && command.action === 'prepare') {
+        return await executeAssignmentPrepare(envelope, actor, command, key, requestDigest)
       }
       const verifiedEnvelope = await submission(snapshot, envelope, actor)
       const transaction = await deps.store.transact(snapshot.tip, draft => {
@@ -133,6 +194,21 @@ export function createApplication(deps: ApplicationDeps): Application {
           if (command.kind === 'feedback') {
             // The continuation reuses the planned dispatch intent prepared above instead of adding a second ledger.
             continuation = planFeedbackContinuation(draft, command, { now, nextOperationId: () => deps.ids.next('operation'), nextEventId: () => deps.ids.next('event') }, actionOperations)
+            const updated = own(draft.workflows, currentTask.taskKey)
+            const entry = updated === undefined ? undefined : Object.values(updated.feedback).find(feedback => feedback.sourceRef === command.sourceRef)
+            if (!entry) throw new Error('feedback_entity_missing')
+            // Persist the source -> continuation identity in the same transaction as the feedback.
+            entry.continuation = {
+              role: continuation.role,
+              reviewerId: continuation.reviewerId,
+              assignmentId: continuation.assignmentId,
+              operationId: continuation.operationId,
+              actionId: continuation.actionId,
+              sessionRef: continuation.sessionRef,
+              waitingFor: continuation.waitingFor,
+              reason: continuation.reason,
+              feedbackIds: continuation.feedback.map(feedback => feedback.feedbackId),
+            }
           }
           const changed = own(draft.localTasks, String(command.taskId))
           if (!changed) throw new Error('domain_task_missing')
