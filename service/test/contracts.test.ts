@@ -92,3 +92,108 @@ test('refuses_array_shaped_oid', () => {
   assert.throws(() => oidSchema.parse('z'.repeat(40)))
   assert.throws(() => oidSchema.parse(sha1 + 'a'))
 })
+
+// --- Policy overrides share the configuration uniqueness rules (fix round 1, finding I1) ---
+
+const expectedVersion = {
+  taskVersion: 2,
+  requirementsVersion: 1,
+  feedbackVersion: 0,
+  configRevision: 1,
+  designHash: null,
+  revisionId: null,
+  head: null,
+  targetRef: null,
+  baseOid: null,
+}
+
+function workflowPolicy(overrides: { reviewers?: unknown; checks?: unknown } = {}) {
+  return {
+    designRequired: true,
+    reviewers: [
+      { id: 'behavior', focus: 'requirements and boundaries' },
+      { id: 'quality', focus: 'code, tests and regressions' },
+    ],
+    checks: [{ id: 'test', source: 'local', argv: ['node', '--test'] }],
+    acceptanceRequired: true,
+    maxActiveTasks: 4,
+    maxRepairRounds: 3,
+    minimumDecisionEvidence: 'operator-attested',
+    ...overrides,
+  }
+}
+
+type PolicyRoute = 'create' | 'adopt' | 'update'
+
+// Every route that accepts a policy override goes through the same public parseCommand entry point.
+function policyOverrideEnvelope(route: PolicyRoute, policy: unknown) {
+  const base = { schemaVersion: 1, requestId: `req-${route}` }
+  if (route === 'create') {
+    return { ...base, expectedVersion: null, command: { kind: 'task.create', title: 'task', body: '', target: null, acceptance: null, policy } }
+  }
+  if (route === 'adopt') {
+    return {
+      ...base,
+      expectedVersion: null,
+      command: {
+        kind: 'task.adopt',
+        nativeRef: { type: 'github', instance: 'gh', project: 'owner/repo', objectType: 'issue', nativeId: '12' },
+        pullRequestRef: null,
+        target: null,
+        acceptance: null,
+        policy,
+      },
+    }
+  }
+  return {
+    ...base,
+    expectedVersion,
+    command: { kind: 'task.update', taskId: 1, title: 'updated title', body: null, acceptance: null, policy, target: null },
+  }
+}
+
+const POLICY_ROUTES: PolicyRoute[] = ['create', 'adopt', 'update']
+
+test('rejects_duplicate_reviewer_ids_in_policy_override', () => {
+  const duplicated = workflowPolicy({
+    reviewers: [
+      { id: 'behavior', focus: 'requirements and boundaries' },
+      { id: 'behavior', focus: 'code, tests and regressions' },
+    ],
+  })
+  for (const route of POLICY_ROUTES) {
+    assert.throws(() => parseCommand(policyOverrideEnvelope(route, duplicated)), /duplicate reviewer id/, `duplicate reviewer ids must be refused on ${route}`)
+  }
+})
+
+test('rejects_duplicate_check_ids_in_policy_override', () => {
+  const duplicated = workflowPolicy({
+    checks: [
+      { id: 'test', source: 'local', argv: ['node', '--test'] },
+      { id: 'test', source: 'remote', argv: ['npm', 'test'] },
+    ],
+  })
+  for (const route of POLICY_ROUTES) {
+    assert.throws(() => parseCommand(policyOverrideEnvelope(route, duplicated)), /duplicate check id/, `duplicate check ids must be refused on ${route}`)
+  }
+})
+
+test('accepts_unique_policy_override_through_public_command_paths', () => {
+  for (const route of POLICY_ROUTES) {
+    const parsed = parseCommand(policyOverrideEnvelope(route, workflowPolicy()))
+    const command = parsed.command
+    if (command.kind !== 'task.create' && command.kind !== 'task.adopt' && command.kind !== 'task.update') {
+      assert.fail(`unexpected command kind ${command.kind} on ${route}`)
+    }
+    assert.deepEqual(
+      command.policy?.reviewers.map((reviewer) => reviewer.id),
+      ['behavior', 'quality'],
+      `unique reviewer ids must survive parsing on ${route}`,
+    )
+    assert.deepEqual(
+      command.policy?.checks.map((check) => check.id),
+      ['test'],
+      `unique check ids must survive parsing on ${route}`,
+    )
+  }
+})

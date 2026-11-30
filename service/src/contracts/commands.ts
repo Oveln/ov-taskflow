@@ -25,6 +25,7 @@ import {
   workflowPhaseSchema,
 } from './model.ts'
 import type { BackendRegistry, GitProjectStore } from './backend.ts'
+import { workflowPolicySchema } from './config.ts'
 
 export const errorCodeSchema = z.enum([
   'invalid_request',
@@ -110,15 +111,12 @@ export const acceptancePlanInputSchema = z.strictObject({
 })
 export type AcceptancePlanInput = z.infer<typeof acceptancePlanInputSchema>
 
-export const policyInputSchema = z.strictObject({
-  designRequired: z.boolean(),
-  reviewers: z.array(z.strictObject({ id: idSchema, focus: z.string().min(1) })).min(1),
-  checks: z.array(z.strictObject({ id: idSchema, source: z.enum(['local', 'remote']), argv: z.array(z.string().min(1)).min(1) })),
-  acceptanceRequired: z.boolean(),
-  maxActiveTasks: z.number().int().min(1),
-  maxRepairRounds: z.number().int().min(0),
-  minimumDecisionEvidence: evidenceLevelSchema,
-})
+/**
+ * A policy override uses the project configuration policy schema itself, so reviewer / check
+ * identifier uniqueness is validated by exactly one implementation (parseConfig and the commands
+ * share it) instead of a second, weaker copy.
+ */
+export const policyInputSchema = workflowPolicySchema
 export type PolicyInput = z.infer<typeof policyInputSchema>
 
 export const reviewFindingInputSchema = z.strictObject({
