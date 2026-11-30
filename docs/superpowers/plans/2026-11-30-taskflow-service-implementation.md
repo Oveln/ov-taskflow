@@ -38,7 +38,7 @@
 
 | 里程碑 | 执行计划 / 任务 | 可验收结果 |
 | --- | --- | --- |
-| M1 核心与本地存储 | [核心计划](2026-11-30-taskflow-core-storage.md) A1–A5 | 独立包可 init / task create / status；事务、状态、意图恢复和显式旧账本迁移 |
+| M1 核心与本地存储 | [核心计划](2026-11-30-taskflow-core-storage.md) A1–A5 | 独立包可 init / task create / status；事务、状态、意图恢复和最终账本移交（2026-11-30 裁定：Beta，不再迁移旧账本） |
 | M2 本地完整产品 | [本地服务计划](2026-11-30-taskflow-local-service.md) B1–B8 | 一个服务、Web、HTTP / stdio MCP、Skills，local 从需求到核实合并闭环 |
 | M3 GitHub | [远端与宿主计划](2026-11-30-taskflow-remote-harness.md) C1–C3 | 明确纳入、远端任务权威、PR / CI / 合并及未知结果恢复 |
 | M4 Forgejo | 同上 C4–C5 | 独立能力检测与契约测试，受控实例集成 |

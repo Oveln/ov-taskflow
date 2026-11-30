@@ -11,13 +11,25 @@ function recorder(): { io: CliIO; out: string[]; err: string[] } {
 }
 
 test('reports_unimplemented_commands_as_explicit_errors', async () => {
-  const cases = [['serve'], ['mcp', '--repo', '.'], ['migrate', '--dry-run']]
+  const cases = [['serve'], ['mcp', '--repo', '.']]
   for (const argv of cases) {
     const r = recorder()
     const code = await main(argv, r.io)
     assert.equal(code, 1, `expected failure exit for ${argv.join(' ')}`)
     assert.match(r.err.join('\n'), /not implemented/i)
     assert.deepEqual(r.out, [], `unimplemented ${argv.join(' ')} must not print a success projection`)
+  }
+})
+
+test('migration_is_explicitly_unsupported', async () => {
+  for (const argv of [['migrate', '--dry-run'], ['migrate', '--apply', '--confirm']]) {
+    const r = recorder()
+    assert.equal(await main(argv, r.io), 1)
+    const output = [...r.out, ...r.err].join('\n')
+    assert.match(output, /legacy_migration_unsupported/)
+    assert.match(output, /Beta/)
+    assert.doesNotMatch(output, /"status"\s*:\s*"migrated"/)
+    assert.doesNotMatch(output, /taskflow-ledger.*(converted|migrated)/i)
   }
 })
 

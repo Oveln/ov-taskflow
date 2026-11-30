@@ -190,6 +190,22 @@ test('confirmed_replay_has_one_effect_and_receipt_is_a_separate_commit', async t
   assert.notEqual((await f.app.advance(1, actor)).workflowPhase, 'delivered')
 })
 
+test('title_only_task_update_keeps_confirmed_receipt', async t => {
+  const f = await journalFixture(t), [op] = await f.journal.prepare(f.envelope, f.transition)
+  assert.ok(op)
+  const receipt = await f.journal.runOperation(op.operationId, {
+    execute: async () => {
+      const snapshot = await f.store.read(), task = snapshot.localTasks['1']!, workflow = snapshot.workflows[task.taskKey]!
+      unwrap(await f.app.execute({ schemaVersion: 1, requestId: 'title-only-update', expectedVersion: workflow.stamp, command: { kind: 'task.update', taskId: 1, title: '展示标题已改', body: null, acceptance: null, policy: null, target: null } }, actor))
+      return outcome('confirmed', 'effect happened before title-only update')
+    },
+    inspect: async () => outcome('uncertain'),
+  })
+  assert.equal(receipt.status, 'confirmed')
+  assert.equal((await f.journal.get(op.operationId)).state, 'confirmed')
+  assert.deepEqual((await f.journal.get(op.operationId)).receipt, receipt)
+})
+
 test('pending_uncertain_and_failed_outcomes_preserve_keys_and_never_resend', async t => {
   const f = await journalFixture(t), [op] = await f.journal.prepare(f.envelope, f.transition)
   assert.ok(op)

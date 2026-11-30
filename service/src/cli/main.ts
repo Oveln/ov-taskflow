@@ -1,6 +1,9 @@
 #!/usr/bin/env node
 import { randomUUID } from 'node:crypto'
+import { readFile, writeFile } from 'node:fs/promises'
 import { git } from '../infrastructure/git/runner.ts'
+import { exportHandover, acceptHandover, recoverHandover } from '../migration/handover.ts'
+import type { HandoverManifest } from '../migration/handover.ts'
 import { locateRepository, currentBranch } from '../infrastructure/git/repository.ts'
 import { GitProjectStore, initializeProject } from '../infrastructure/git/store.ts'
 import { createLocalTask } from '../backends/local/index.ts'
@@ -35,7 +38,9 @@ const USAGE = [
   '  mcp    [--repo <dir>]      connect a stdio MCP client to a running service',
   '  status [--repo <dir>]      print the bounded project summary',
   '  doctor [--repo <dir>]      verify the required Node and Git versions',
-  '  migrate --dry-run          inspect legacy ledger migration',
+  '  migrate                    report that legacy ledger migration is unsupported in this Beta',
+  '  transfer --export [--out <path>] | --accept <manifest>  export or accept a writer handover manifest',
+  '  recover [--repo <dir>]     report handover readiness without claiming ownership',
 ].join('\n')
 
 function message(error: unknown): string {
@@ -110,6 +115,41 @@ export function defaultToolchainProbe(): ToolchainProbe {
   }
 }
 
+function optionValue(values: string[], name: string): string | undefined {
+  const index = values.indexOf(name)
+  return index >= 0 ? values[index + 1] : undefined
+}
+
+async function migrationCommand(argv: string[], io: CliIO): Promise<number> {
+  const command = argv[0]!
+  const values = argv.slice(1)
+  if (command === 'migrate') {
+    // Beta ruling: old taskflow-ledger conversion is dropped. This path reads no ref and changes
+    // nothing, and it never prints a migration success projection.
+    io.err('error: legacy_migration_unsupported: this Beta ignores refs/heads/taskflow-ledger and does not convert old ledgers; no ref or project data was read or changed')
+    return 1
+  }
+  const repo = await locateRepository(optionValue(values, '--repo') ?? process.cwd())
+  if (command === 'transfer') {
+    if (values.includes('--export')) {
+      const manifest = await exportHandover(repo)
+      const out = optionValue(values, '--out')
+      if (out !== undefined) await writeFile(out, JSON.stringify(manifest, null, 2) + '\n')
+      io.out(JSON.stringify(manifest))
+      return 0
+    }
+    const path = optionValue(values, '--accept')
+    if (path === undefined) throw new Error('invalid_request: transfer requires --export or --accept <manifest>')
+    io.out(JSON.stringify(await acceptHandover(repo, JSON.parse(await readFile(path, 'utf8')) as HandoverManifest)))
+    return 0
+  }
+  if (command === 'recover') {
+    io.out(JSON.stringify(await recoverHandover(repo)))
+    return 0
+  }
+  throw new Error('unsupported_command: ' + command)
+}
+
 /**
  * Local operator entry point. Unavailable workflow, server and migration stages fail explicitly.
  */
@@ -134,9 +174,13 @@ export async function main(argv: string[], io: CliIO): Promise<number> {
     case 'status':
       try { return await localCommand(argv, io) }
       catch (error) { io.err('error: ' + message(error)); return 1 }
+    case 'migrate':
+    case 'transfer':
+    case 'recover':
+      try { return await migrationCommand(argv, io) }
+      catch (error) { io.err('error: ' + message(error)); return 1 }
     case 'serve':
     case 'mcp':
-    case 'migrate':
       io.err(`error: '${command}' is not implemented in this build; no project, workspace or remote state was changed`)
       io.err('this command is reserved for a later implementation stage')
       return 1

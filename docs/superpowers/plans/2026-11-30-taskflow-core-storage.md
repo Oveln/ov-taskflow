@@ -110,7 +110,7 @@ assert.equal((await reopened.advance(taskId, actor)).waitingFor, 'operation_unce
 - [ ] **Step 4: 绿测试。** operations、workflow、storage 同跑；从另一个应用实例 query 同一未知意图，确认状态可解释、nextActions 不含重复外部调用。
 - [ ] **Step 5: 提交。** `feat: persist idempotent actions and evidence based recovery`。
 
-### Task A5: 历史迁移、旧 writer guard 与最终账本移交
+### Task A5: 最终账本移交（2026-11-30 裁定：Beta，破坏性更新可接受，旧账本迁移与旧 writer guard 取消）
 
 **Files:** Create: `service/src/migration/{legacy,handover}.ts`、`service/test/{migration,handover}.test.ts`、`service/test/fixtures/legacy/`；Modify: CLI migrate / transfer / recover 命令。兼容证据读取 [旧 store](../../../lib/store.js#L164)，生产代码不导入它。
 

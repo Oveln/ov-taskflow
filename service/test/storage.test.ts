@@ -106,13 +106,16 @@ for (const mode of ['config', 'task-create']) test('two_process_writers_do_not_l
   assert.equal(after.project.revision, 2)
 })
 
-test('init_refuses_legacy_ledger_and_missing_target', async t => {
+test('init_ignores_legacy_ledger_and_refuses_missing_target', async t => {
   const f = await repoFixture(t)
+  const legacyTip = f.git(['rev-parse', 'main'])
   f.git(['branch', 'taskflow-ledger'])
-  await assert.rejects(initializeProject(await locateRepository(f.root), config, actor), /migration_required/)
-  assert.throws(() => f.git(['rev-parse', '--verify', 'ov-taskflow']))
-  f.git(['branch', '-D', 'taskflow-ledger'])
-  await assert.rejects(initializeProject(await locateRepository(f.root), { ...config, repository: { targetBranch: 'missing' } }, actor), /target/)
+  const result = await initializeProject(await locateRepository(f.root), config, actor)
+  assert.equal(result.initialized, true)
+  assert.equal(f.git(['rev-parse', 'refs/heads/taskflow-ledger']), legacyTip, 'the old ledger ref is left untouched')
+  assert.notEqual(f.git(['rev-parse', 'refs/heads/ov-taskflow']), legacyTip)
+  const g = await repoFixture(t, { name: 'missing-target' })
+  await assert.rejects(initializeProject(await locateRepository(g.root), { ...config, repository: { targetBranch: 'missing' } }, actor), /target/)
 })
 
 test('external_commit_refuses_writes', async t => {

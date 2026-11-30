@@ -3,7 +3,7 @@ import type { Clock, CommandEnvelope, IdSource } from '../contracts/commands.ts'
 import { commandEnvelopeSchema } from '../contracts/commands.ts'
 import type { ActorContext, ExternalOutcome, Operation, Role, Task, Transition, VersionStamp, JsonValue } from '../contracts/model.ts'
 import { actorContextSchema, externalOutcomeSchema, operationSchema, roleSchema, taskSchema, transitionSchema, workflowStateSchema } from '../contracts/model.ts'
-import { BusinessError, digest, own, put, reject, stampMatches } from '../domain/review.ts'
+import { BusinessError, digest, own, put, reject } from '../domain/review.ts'
 import { currentStamp, factsFromSnapshot } from '../domain/workflow.ts'
 import { projectQuery } from '../application/query.ts'
 
@@ -27,9 +27,11 @@ function jsonObject(value: JsonValue | undefined): { [key: string]: JsonValue } 
 /** Receipt evidence binds semantic inputs, independently of pause/closure and display counters. */
 function evidenceInputsAreCurrent(snapshot: ProjectSnapshot, op: Operation): boolean {
   const task = operationTask(snapshot, op), workflow = task && own(snapshot.workflows, task.taskKey)
-  if (!task || !workflow || !stampMatches(op.stamp, currentStamp(task, factsFromSnapshot(snapshot, task, workflow)))) return false
+  const current = task && workflow ? currentStamp(task, factsFromSnapshot(snapshot, task, workflow)) : null
+  // A taskVersion changes for title edits; semantic body/acceptance and all other stamp inputs still bind evidence.
+  if (!task || !workflow || !current || !Object.keys(current).every(key => key === 'taskVersion' || op.stamp[key as keyof VersionStamp] === current[key as keyof VersionStamp])) return false
   const frozen = jsonObject(op.frozenRequest), frozenTask = jsonObject(frozen?.task)
-  if (frozenTask && ['title', 'body', 'acceptancePlanId'].some(key => frozenTask[key] !== task[key as 'title' | 'body' | 'acceptancePlanId'])) return false
+  if (frozenTask && ['body', 'acceptancePlanId'].some(key => frozenTask[key] !== task[key as 'body' | 'acceptancePlanId'])) return false
   return (!frozen?.config || digest(frozen.config) === digest(snapshot.config)) && (!frozen?.feedback || digest(frozen.feedback) === digest(workflow.feedback))
 }
 function outcomeIdentity(outcome: ExternalOutcome): string {

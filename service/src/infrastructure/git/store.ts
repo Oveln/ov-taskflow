@@ -11,9 +11,8 @@ import type { ActorContext, Oid } from '../../contracts/model.ts'
 import { git, runGit } from './runner.ts'
 
 export const METADATA_REF = 'refs/heads/ov-taskflow'
-const LEGACY_REF = 'refs/heads/taskflow-ledger'
 const localIdentitySchema = z.strictObject({ writerId: z.uuid() })
-const subjectPrefix = 'ov-taskflow service v1 '
+export const SUBJECT_PREFIX = 'ov-taskflow service v1 '
 const digest = (value: string): string => createHash('sha256').update(value).digest('hex')
 const localDirectory = (repo: RepositoryIdentity): string => join(repo.commonDir, 'ov-taskflow')
 
@@ -116,7 +115,7 @@ async function publish(repo: RepositoryIdentity, snapshot: ProjectSnapshot, oldT
     const tree = await git(repo.worktree, ['write-tree'], { env })
     const args = ['-c', 'commit.gpgSign=false', 'commit-tree', tree]
     if (oldTip) args.push('-p', oldTip)
-    const tip = oidSchema.parse(await git(repo.worktree, args, { input: subjectPrefix + snapshot.project.writerId + '\n', env }))
+    const tip = oidSchema.parse(await git(repo.worktree, args, { input: SUBJECT_PREFIX + snapshot.project.writerId + '\n', env }))
     await assertWritableWorktrees(repo)
     const expected = oldTip ?? '0'.repeat(repo.objectFormat === 'sha1' ? 40 : 64)
     const result = await runGit(repo.worktree, ['update-ref', METADATA_REF, tip, expected])
@@ -137,7 +136,7 @@ export class GitProjectStore implements StorePort {
     const repo = this.repository, tip = await refTip(repo)
     if (tip === null) throw new Error('needs_init: initialize this repository first')
     const subject = await git(repo.worktree, ['show', '-s', '--format=%s', tip])
-    if (!subject.startsWith(subjectPrefix)) throw new Error('external_metadata_change: non-service metadata commit')
+    if (!subject.startsWith(SUBJECT_PREFIX)) throw new Error('external_metadata_change: non-service metadata commit')
     const result = await runGit(repo.worktree, ['ls-tree', '-rz', '--full-tree', tip])
     if (result.status !== 0) throw new Error('corrupt_metadata: cannot read tree')
     const raw: { project?: unknown; config?: unknown; localTasks: Record<string, unknown>; localPullRequests: Record<string, unknown>; workflows: Record<string, unknown>; operations: Record<string, unknown>; requests: Record<string, unknown>; events: Record<string, unknown> } = { localTasks: {}, localPullRequests: {}, workflows: {}, operations: {}, requests: {}, events: {} }
@@ -169,7 +168,7 @@ export class GitProjectStore implements StorePort {
     const config = parseConfig(raw.config)
     const repository = { targetRef: 'refs/heads/' + config.repository.targetBranch, baseOid: oidSchema.parse(await git(repo.worktree, ['rev-parse', '--verify', 'refs/heads/' + config.repository.targetBranch + '^{commit}'])) }
     const snapshot = validate(projectSnapshotSchema.parse({ tip, repository, ...raw }))
-    if (subject !== subjectPrefix + snapshot.project.writerId) throw new Error('external_metadata_change: writer marker mismatch')
+    if (subject !== SUBJECT_PREFIX + snapshot.project.writerId) throw new Error('external_metadata_change: writer marker mismatch')
     const canonical = Object.keys(filesOf(snapshot)).sort()
     if (JSON.stringify([...seen].sort()) !== JSON.stringify(canonical)) throw new Error('corrupt_metadata: entity path mismatch')
     return snapshot
@@ -212,9 +211,7 @@ export async function initializeProject(repo: RepositoryIdentity, configuration:
       if (JSON.stringify(snapshot.config) !== JSON.stringify(config)) throw new Error('invalid_config: already initialized with different configuration')
       return { tip: snapshot.tip, project: snapshot.project, initialized: false }
     }
-    const legacy = await runGit(repo.worktree, ['show-ref', '--verify', '--quiet', LEGACY_REF])
-    if (legacy.status === 0) throw new Error('capability_missing: migration_required for existing taskflow-ledger')
-    if (legacy.status !== 1) throw new Error('cannot_check_legacy_ledger')
+    // Beta ruling: refs/heads/taskflow-ledger is ignored, never converted or used as a gate.
     const target = await runGit(repo.worktree, ['rev-parse', '--verify', 'refs/heads/' + config.repository.targetBranch + '^{commit}'])
     if (target.status !== 0) throw new Error('invalid_config: target branch must identify an existing commit')
     const base = oidSchema.parse(target.stdout.toString('utf8').trim())
