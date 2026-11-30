@@ -205,7 +205,7 @@ test('pending_uncertain_and_failed_outcomes_preserve_keys_and_never_resend', asy
   assert.equal(effects, 1)
 })
 
-test('moved_feedback_and_pause_prevent_start_and_late_execution_only_enters_history', async t => {
+test('moved_feedback_keeps_late_execution_only_in_history', async t => {
   const f = await journalFixture(t), [op] = await f.journal.prepare(f.envelope, f.transition)
   assert.ok(op)
   let effects = 0
@@ -214,8 +214,8 @@ test('moved_feedback_and_pause_prevent_start_and_late_execution_only_enters_hist
       effects++
       const snapshot = await f.store.read()
       const workflow = snapshot.workflows['task-1']!
-      unwrap(await f.app.execute({ schemaVersion: 1, requestId: 'pause-during-execute', expectedVersion: workflow.stamp, command: { kind: 'control', taskId: 1, action: 'pause', reason: 'stop new work' } }, actor))
-      return outcome('confirmed', 'late execution after pause')
+      unwrap(await f.app.execute({ schemaVersion: 1, requestId: 'feedback-during-execute', expectedVersion: workflow.stamp, command: { kind: 'feedback', taskId: 1, sourceRef: 'new-input', rawText: 'new execution requirements', targetRole: 'design' } }, actor))
+      return outcome('confirmed', 'late execution after feedback')
     },
     inspect: async () => { throw new Error('not used') },
   })
@@ -269,19 +269,36 @@ test('journal_request_result_replays_through_application_contract', async t => {
   assert.equal((await f.app.execute(f.envelope, actor)).ok, true)
 })
 
-test('stale_start_and_cancelled_signal_do_not_call_executor', async t => {
+test('stale_unstarted_run_terminalizes_superseded_intent_without_effect', async t => {
   const f = await journalFixture(t), [op] = await f.journal.prepare(f.envelope, f.transition)
   assert.ok(op)
   let effects = 0
   const executor = { execute: async () => { effects++; return outcome('confirmed') }, inspect: async () => outcome('uncertain') }
-  const abort = new AbortController(); abort.abort()
-  assert.equal((await f.journal.runOperation(op.operationId, executor, abort.signal)).status, 'failed')
-  assert.equal((await f.journal.get(op.operationId)).attempts, 0)
   const snapshot = await f.store.read()
   await f.store.transact(snapshot.tip, draft => { draft.config.workflow.maxRepairRounds++ })
-  await assert.rejects(f.journal.runOperation(op.operationId, executor), /stale_version/)
+  let result: ExternalOutcome | undefined
+  await assert.doesNotReject(async () => { result = await f.journal.runOperation(op.operationId, executor) })
+  assert.equal(result?.status, 'failed')
+  const after = await f.journal.get(op.operationId)
+  assert.equal(after.state, 'failed'); assert.equal(after.attempts, 0)
+  assert.match(after.receipt!.evidence.detail, /superseded before execution.*no effect attempted/)
+  assert.equal(after.history?.at(-1)?.stale, true)
+  assert.deepEqual(after.frozenRequest, op.frozenRequest)
   assert.equal(effects, 0)
-  assert.equal((await f.journal.get(op.operationId)).state, 'planned')
+})
+
+test('pre_execution_abort_persists_terminal_failed_receipt', async t => {
+  const f = await journalFixture(t), [op] = await f.journal.prepare(f.envelope, f.transition)
+  assert.ok(op)
+  let effects = 0
+  const abort = new AbortController(); abort.abort()
+  const result = await f.journal.runOperation(op.operationId, { execute: async () => { effects++; return outcome('confirmed') }, inspect: async () => outcome('uncertain') }, abort.signal)
+  assert.equal(result.status, 'failed')
+  const after = await f.journal.get(op.operationId)
+  assert.equal(after.state, 'failed'); assert.equal(after.attempts, 0)
+  assert.deepEqual(after.receipt, result)
+  assert.match(after.receipt!.evidence.detail, /no effect attempted/)
+  assert.equal(effects, 0)
 })
 
 test('executor_interruption_is_uncertain_and_inspection_failure_never_resends', async t => {
@@ -306,4 +323,184 @@ test('unresolved_effect_blocks_new_role_intent_and_keeps_original_key', async t 
   const ops = await f.journal.prepare(next, { entityChanges: [], events: [], actions: [{ ...op.action!, actionId: 'different-role', payload: { taskId: 1, role: 'implement' } }] })
   assert.equal(ops[0]?.operationId, op.operationId)
   assert.equal(Object.values((await f.store.read()).operations).filter(candidate => ['planned', 'in_flight', 'uncertain'].includes(candidate.state)).length, 1)
+})
+
+for (const kind of ['feedback', 'task.update'] as const) test('new_business_input_supersedes_unstarted_claim_' + kind, async t => {
+  const f = await journalFixture(t), [op] = await f.journal.prepare(f.envelope, f.transition)
+  assert.ok(op)
+  const before = await f.store.read()
+  const command = kind === 'feedback' ? { kind, taskId: 1, sourceRef: 'new-feedback', rawText: 'newest request', targetRole: 'design' as const } : { kind, taskId: 1, title: null, body: 'newest requirements', acceptance: null, target: null, policy: null }
+  const data = unwrap<{ operationIds: string[] }>(await f.app.execute({ schemaVersion: 1, requestId: 'new-input-' + kind, expectedVersion: before.workflows['task-1']!.stamp, command }, actor))
+  const after = await f.store.read(), old = after.operations[op.operationId]!
+  assert.equal(old.state, 'failed'); assert.equal(old.attempts, 0)
+  assert.match(old.receipt!.evidence.detail, /superseded before execution.*no effect attempted/)
+  assert.equal(old.history?.at(-1)?.stale, true)
+  assert.deepEqual(old.frozenRequest, op.frozenRequest)
+  assert.equal(data.operationIds.length, 1); assert.notEqual(data.operationIds[0], op.operationId)
+  assert.equal(after.operations[data.operationIds[0]!]!.state, 'planned')
+  assert.deepEqual(after.operations[data.operationIds[0]!]!.stamp, after.workflows['task-1']!.stamp)
+  assert.equal(f.repo.git(['rev-list', '--count', before.tip + '..' + after.tip]), '1')
+})
+
+test('advance_supersedes_config_stale_plan_before_filtering_new_action', async t => {
+  const f = await journalFixture(t), [op] = await f.journal.prepare(f.envelope, f.transition)
+  assert.ok(op)
+  const snapshot = await f.store.read()
+  await f.store.transact(snapshot.tip, draft => { draft.config.workflow.maxRepairRounds++ })
+  const before = await f.store.read()
+  const query = await f.app.query({ kind: 'status', taskId: 1, cursor: null, limit: 10 }, actor)
+  assert.equal(query.projection?.nextActions.length, 1, 'read-only query exposes current action despite stale unstarted packet')
+  assert.equal((await f.store.read()).tip, before.tip)
+  const progress = await f.app.advance(1, actor)
+  const after = await f.store.read()
+  assert.equal(after.operations[op.operationId]!.state, 'failed')
+  const active = Object.values(after.operations).filter(candidate => candidate.action && ['planned', 'in_flight', 'uncertain'].includes(candidate.state))
+  assert.equal(active.length, 1); assert.notEqual(active[0]!.operationId, op.operationId)
+  assert.equal(active[0]!.stamp.configRevision, after.project.configRevision)
+  assert.equal(progress.waitingFor, 'harness_dispatch')
+})
+
+for (const drift of ['native_close', 'pause', 'merged_pr', 'target_move', 'stopped_conflict'] as const) test('confirmed_effect_survives_environment_drift_' + drift, async t => {
+  const f = await journalFixture(t), [op] = await f.journal.prepare(f.envelope, f.transition)
+  assert.ok(op)
+  let effects = 0, inspections = 0
+  const executor = {
+    execute: async () => {
+      effects++
+      const snapshot = await f.store.read()
+      if (drift === 'pause') unwrap(await f.app.execute({ schemaVersion: 1, requestId: 'pause-in-flight', expectedVersion: snapshot.workflows['task-1']!.stamp, command: { kind: 'control', taskId: 1, action: 'pause', reason: 'operator paused' } }, actor))
+      else if (drift === 'target_move') { f.repo.write('new-base.txt', 'new base'); f.repo.commit('move target during effect') }
+      else await f.store.transact(snapshot.tip, draft => {
+        if (drift === 'native_close') draft.localTasks['1']!.nativeState = 'closed'
+        if (drift === 'stopped_conflict') draft.workflows['task-1']!.blockers.push({ code: 'stopped', detail: 'operator stopped' }, { code: 'conflict', detail: 'environment conflict' })
+        if (drift === 'merged_pr') draft.localPullRequests.pr = { localPullRequestId: 'pr', taskKey: 'task-1', backendRef: { ...draft.localTasks['1']!.backendRef, objectType: 'pr', nativeId: 'pr-1' }, sourceBranch: 'task/1', targetRef: 'refs/heads/main', head: f.repo.base, baseOid: f.repo.base, state: 'merged', createdAt: now, updatedAt: now }
+      })
+      return outcome('confirmed', 'verified effect despite environment drift')
+    },
+    inspect: async () => { inspections++; return outcome('confirmed') },
+  }
+  const result = await f.journal.runOperation(op.operationId, executor)
+  assert.equal(result.status, 'confirmed')
+  const after = await f.journal.get(op.operationId)
+  assert.equal(after.state, 'confirmed'); assert.deepEqual(after.receipt, result)
+  assert.equal(after.history?.at(-1)?.stale, false)
+  const beforePoll = (await f.store.read()).tip
+  await f.app.advance(1, actor); await f.app.advance(1, actor)
+  assert.equal((await f.store.read()).tip, beforePoll)
+  const query = await f.app.query({ kind: 'status', taskId: 1, cursor: null, limit: 10 }, actor)
+  assert.notEqual(query.projection?.waitingFor, 'operation_uncertain')
+  if (drift === 'target_move') {
+    assert.equal(query.projection?.waitingFor, 'external')
+    assert.ok(query.projection?.blockers.some(blocker => blocker.code === 'external_change'))
+  }
+  assert.equal(inspections, 0); assert.equal(effects, 1)
+})
+
+test('claim_cas_loser_inspects_without_second_effect', async t => {
+  const f = await journalFixture(t), [op] = await f.journal.prepare(f.envelope, f.transition)
+  assert.ok(op)
+  let go!: () => void, bothReady!: () => void, effectReady!: () => void, finishEffect!: () => void
+  const gate = new Promise<void>(resolve => { go = resolve }), ready = new Promise<void>(resolve => { bothReady = resolve })
+  const effect = new Promise<void>(resolve => { effectReady = resolve }), finish = new Promise<void>(resolve => { finishEffect = resolve })
+  const tips: string[] = []
+  function racingStore(loser: boolean) {
+    let initial = true
+    return { read: async () => { const snapshot = await f.store.read(); if (initial) { initial = false; tips.push(snapshot.tip); if (tips.length === 2) bothReady(); await gate }; return snapshot }, transact: async <T>(tip: string, update: (draft: import('../src/contracts/backend.ts').ProjectSnapshot) => T) => { if (loser) await effect; return f.store.transact(tip, update) } }
+  }
+  let effects = 0, inspections = 0
+  const executor = { execute: async () => { effects++; effectReady(); await finish; return outcome('confirmed') }, inspect: async () => { inspections++; return outcome('confirmed') } }
+  const a = new OperationJournal({ ...f.deps, store: racingStore(false), actor }), b = new OperationJournal({ ...f.deps, store: racingStore(true), actor })
+  const winner = a.runOperation(op.operationId, executor)
+  const loser = b.runOperation(op.operationId, executor).catch(error => ({ status: 'rejected', error: String(error) }))
+  await ready; assert.equal(tips[0], tips[1]); go()
+  const result = await loser; finishEffect(); const confirmed = await winner
+  assert.equal(result.status, 'confirmed'); assert.equal(confirmed.status, 'confirmed')
+  assert.equal(effects, 1); assert.equal(inspections, 1)
+  assert.equal((await f.journal.get(op.operationId)).attempts, 1)
+})
+
+for (const status of ['uncertain', 'pending'] as const) test('inconclusive_poll_keeps_metadata_tip_stable_' + status, async t => {
+  let inspections = 0
+  const f = await setup(t, { execute: async () => { throw new Error('must not resend') }, inspect: async () => { inspections++; return { ...outcome('uncertain', 'no new evidence'), evidence: { ...outcome('uncertain').evidence, detail: 'no new evidence', observedAt: inspections === 1 ? now : '2026-11-30T06:01:00Z' } } } })
+  await seedInFlight(f, status === 'pending' ? outcome('pending') : null)
+  await f.app.advance(1, actor)
+  const before = await f.store.read()
+  await f.app.advance(1, actor)
+  const after = await f.store.read()
+  assert.equal(inspections, 2)
+  assert.equal(after.tip, before.tip)
+  assert.deepEqual(after.operations, before.operations)
+  assert.deepEqual(after.events, before.events)
+})
+
+test('committed_advance_returns_accepted_receipt_when_post_commit_reconcile_fails', async t => {
+  const f = await setup(t), snapshot = await f.store.read()
+  let committed = false
+  const app = createApplication({ ...f.deps, store: { read: async () => { if (committed) throw new BusinessError('service_unavailable', 'post-commit unavailable'); return f.store.read() }, transact: async <T>(tip: string, update: (draft: import('../src/contracts/backend.ts').ProjectSnapshot) => T) => { const result = await f.store.transact(tip, update); committed = true; return result } } })
+  const envelope: CommandEnvelope = { schemaVersion: 1, requestId: 'commit-before-failure', expectedVersion: snapshot.workflows['task-1']!.stamp, command: { kind: 'advance', taskId: 1 } }
+  const result = await app.execute(envelope, actor)
+  assert.equal(committed, true); assert.equal(result.ok, true)
+  const data = unwrap<{ operationId: string; status: string }>(result)
+  assert.equal(data.status, 'accepted')
+  assert.equal((await f.store.read()).operations[data.operationId]!.completion, 'accepted')
+  assert.deepEqual(await f.app.execute(envelope, actor), result)
+})
+
+
+test('advance_request_operation_records_accepted_completion', async t => {
+  const f = await setup(t), snapshot = await f.store.read()
+  const result = await f.app.execute({ schemaVersion: 1, requestId: 'accepted-operation', expectedVersion: snapshot.workflows['task-1']!.stamp, command: { kind: 'advance', taskId: 1 } }, actor)
+  const data = unwrap<{ operationId: string }>(result)
+  assert.equal((await f.store.read()).operations[data.operationId]!.completion, 'accepted')
+})
+
+test('frozen_request_mismatch_keeps_confirmed_evidence_in_history_only', async t => {
+  const f = await journalFixture(t), [op] = await f.journal.prepare(f.envelope, f.transition)
+  assert.ok(op)
+  const result = await f.journal.runOperation(op.operationId, { execute: async () => {
+    const snapshot = await f.store.read()
+    await f.store.transact(snapshot.tip, draft => { draft.operations[op.operationId]!.frozenRequest = { unexpected: 'frozen input was modified' } })
+    return outcome('confirmed')
+  }, inspect: async () => outcome('uncertain') })
+  assert.equal(result.status, 'uncertain')
+  const after = await f.journal.get(op.operationId)
+  assert.equal(after.state, 'uncertain'); assert.equal(after.receipt, null)
+  assert.equal(after.history?.at(-1)?.stale, true)
+})
+
+
+for (const change of ['title', 'pause'] as const) test('strict_supersede_for_display_or_pause_preserves_semantic_counters_' + change, async t => {
+  const f = await journalFixture(t), [op] = await f.journal.prepare(f.envelope, f.transition)
+  assert.ok(op)
+  const before = await f.store.read(), stamp = before.workflows['task-1']!.stamp
+  const command = change === 'title' ? { kind: 'task.update' as const, taskId: 1, title: 'display-only change', body: null, acceptance: null, target: null, policy: null } : { kind: 'control' as const, taskId: 1, action: 'pause' as const, reason: 'pause before dispatch' }
+  unwrap(await f.app.execute({ schemaVersion: 1, requestId: 'strict-' + change, expectedVersion: stamp, command }, actor))
+  const after = await f.store.read(), old = after.operations[op.operationId]!
+  assert.equal(old.state, 'failed'); assert.equal(old.attempts, 0)
+  assert.match(old.receipt!.evidence.detail, /superseded before execution.*no effect attempted/)
+  assert.equal(after.workflows['task-1']!.stamp.requirementsVersion, stamp.requirementsVersion)
+  assert.equal(after.workflows['task-1']!.stamp.feedbackVersion, stamp.feedbackVersion)
+  assert.equal(after.workflows['task-1']!.stamp.taskVersion, stamp.taskVersion + 1)
+  assert.deepEqual(old.frozenRequest, op.frozenRequest)
+  const active = Object.values(after.operations).filter(candidate => ['planned', 'in_flight', 'uncertain'].includes(candidate.state))
+  assert.equal(active.length, change === 'title' ? 1 : 0)
+})
+
+
+test('claim_cas_after_config_change_supersedes_unstarted_instead_of_creating_uncertainty', async t => {
+  const f = await journalFixture(t), [op] = await f.journal.prepare(f.envelope, f.transition)
+  assert.ok(op)
+  let inject = true, inspections = 0, effects = 0
+  const journal = new OperationJournal({ ...f.deps, actor, store: {
+    read: f.store.read.bind(f.store),
+    transact: async <T>(tip: string, update: (draft: import('../src/contracts/backend.ts').ProjectSnapshot) => T) => {
+      if (inject) { inject = false; const snapshot = await f.store.read(); await f.store.transact(snapshot.tip, draft => { draft.config.workflow.maxRepairRounds++ }) }
+      return f.store.transact(tip, update)
+    },
+  } })
+  const result = await journal.runOperation(op.operationId, { execute: async () => { effects++; return outcome('confirmed') }, inspect: async () => { inspections++; return outcome('uncertain') } })
+  assert.equal(result.status, 'failed')
+  assert.equal((await journal.get(op.operationId)).state, 'failed')
+  assert.equal((await journal.get(op.operationId)).attempts, 0)
+  assert.equal(inspections, 0); assert.equal(effects, 0)
 })

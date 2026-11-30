@@ -1,9 +1,9 @@
 import type { GitProjectStore, OperationExecutor, ProjectSnapshot } from '../contracts/backend.ts'
 import type { Clock, CommandEnvelope, IdSource } from '../contracts/commands.ts'
 import { commandEnvelopeSchema } from '../contracts/commands.ts'
-import type { ActorContext, ExternalOutcome, Operation, Role, Task, Transition, VersionStamp } from '../contracts/model.ts'
+import type { ActorContext, ExternalOutcome, Operation, Role, Task, Transition, VersionStamp, JsonValue } from '../contracts/model.ts'
 import { actorContextSchema, externalOutcomeSchema, operationSchema, roleSchema, taskSchema, transitionSchema, workflowStateSchema } from '../contracts/model.ts'
-import { digest, own, put, reject } from '../domain/review.ts'
+import { BusinessError, digest, own, put, reject, stampMatches } from '../domain/review.ts'
 import { currentStamp, factsFromSnapshot } from '../domain/workflow.ts'
 import { projectQuery } from '../application/query.ts'
 
@@ -15,11 +15,42 @@ export function operationTask(snapshot: ProjectSnapshot, op: Operation): Task | 
   return Object.values(snapshot.localTasks).find(task => op.target.nativeRef && digest(op.target.nativeRef) === digest(task.backendRef))
 }
 export function sameStamp(a: VersionStamp, b: VersionStamp): boolean { return Object.keys(b).every(key => a[key as keyof VersionStamp] === b[key as keyof VersionStamp]) }
+export function operationStampIsCurrent(snapshot: ProjectSnapshot, op: Operation): boolean {
+  const task = operationTask(snapshot, op), workflow = task && own(snapshot.workflows, task.taskKey)
+  return !!task && !!workflow && sameStamp(op.stamp, currentStamp(task, factsFromSnapshot(snapshot, task, workflow)))
+}
 export function operationIsCurrent(snapshot: ProjectSnapshot, op: Operation): boolean {
   const task = operationTask(snapshot, op), workflow = task && own(snapshot.workflows, task.taskKey)
   return !!task && !!workflow && sameStamp(op.stamp, currentStamp(task, factsFromSnapshot(snapshot, task, workflow))) && !workflow.paused && !workflow.blockers.some(blocker => ['stopped', 'conflict'].includes(blocker.code)) && task.nativeState === 'open' && task.target.targetRef === snapshot.repository.targetRef && task.target.baseOid === snapshot.repository.baseOid && !Object.values(snapshot.localPullRequests).some(pr => pr.taskKey === task.taskKey && pr.state !== 'open')
 }
+function jsonObject(value: JsonValue | undefined): { [key: string]: JsonValue } | undefined { return value !== null && typeof value === 'object' && !Array.isArray(value) ? value : undefined }
+/** Receipt evidence binds semantic inputs, independently of pause/closure and display counters. */
+function evidenceInputsAreCurrent(snapshot: ProjectSnapshot, op: Operation): boolean {
+  const task = operationTask(snapshot, op), workflow = task && own(snapshot.workflows, task.taskKey)
+  if (!task || !workflow || !stampMatches(op.stamp, currentStamp(task, factsFromSnapshot(snapshot, task, workflow)))) return false
+  const frozen = jsonObject(op.frozenRequest), frozenTask = jsonObject(frozen?.task)
+  if (frozenTask && ['title', 'body', 'acceptancePlanId'].some(key => frozenTask[key] !== task[key as 'title' | 'body' | 'acceptancePlanId'])) return false
+  return (!frozen?.config || digest(frozen.config) === digest(snapshot.config)) && (!frozen?.feedback || digest(frozen.feedback) === digest(workflow.feedback))
+}
+function outcomeIdentity(outcome: ExternalOutcome): string {
+  // A later observation time alone is not new evidence and must not publish another polling commit.
+  return digest({ status: outcome.status, source: outcome.evidence.source, detail: outcome.evidence.detail, evidenceLevel: outcome.evidence.evidenceLevel })
+}
 export function requestDigest(envelope: CommandEnvelope, actor: ActorContext): string { return digest({ envelope, actor }) }
+const unstarted = (op: Operation): boolean => op.state === 'planned' && op.attempts === 0
+function noEffectReceipt(now: string, detail: string): ExternalOutcome { return { status: 'failed', evidence: { source: 'operator', detail, evidenceLevel: 'operator-attested', observedAt: now } } }
+function terminalizeUnstarted(op: Operation, receipt: ExternalOutcome, stale: boolean, now: string): void {
+  op.state = 'failed'; op.receipt = receipt; op.lease = null; op.updatedAt = now
+  op.history = [...(op.history ?? []), { outcome: receipt, stale, recordedAt: now }]
+}
+/** Safe only for an intent that has never been claimed; never releases an uncertain effect. */
+export function supersedeStalePlanned(draft: ProjectSnapshot, taskId: number, clock: Clock): void {
+  for (const op of Object.values(draft.operations)) {
+    if (!unstarted(op) || operationTask(draft, op)?.taskId !== taskId || operationStampIsCurrent(draft, op)) continue
+    const now = clock.now()
+    terminalizeUnstarted(op, noEffectReceipt(now, 'superseded before execution; no effect attempted'), true, now)
+  }
+}
 
 /** Apply only the A3 aggregate changes; storage owns publication and validation. */
 export function applyTransition(draft: ProjectSnapshot, transition: Transition): void {
@@ -35,6 +66,7 @@ export function applyTransition(draft: ProjectSnapshot, transition: Transition):
 /** Synchronous half used INSIDE the application's existing business transaction. Never publishes. */
 export function prepareActions(draft: ProjectSnapshot, envelope: CommandEnvelope, transition: Transition, deps: Omit<JournalDeps, 'store'>): Operation[] {
   const hash = requestDigest(envelope, deps.actor), operations: Operation[] = []
+  if ('taskId' in envelope.command) supersedeStalePlanned(draft, envelope.command.taskId, deps.clock)
   const prior = own(draft.requests, digest(envelope.requestId))
   if (prior && (prior.digest !== hash || prior.actorId !== deps.actor.principalId)) reject('request_digest_mismatch', 'requestId already has different input')
   const existingRequest = Object.values(draft.operations).filter(op => op.requestId === envelope.requestId)
@@ -107,52 +139,93 @@ export class OperationJournal {
     return op
   }
   private evidence(status: ExternalOutcome['status'], detail: string): ExternalOutcome { return { status, evidence: { source: 'operator', detail, evidenceLevel: 'operator-attested', observedAt: this.deps.clock.now() } } }
+  async supersedeStalePlanned(taskId: number): Promise<void> {
+    const before = await this.deps.store.read()
+    if (!Object.values(before.operations).some(op => unstarted(op) && operationTask(before, op)?.taskId === taskId && !operationStampIsCurrent(before, op))) return
+    await this.deps.store.transact(before.tip, draft => supersedeStalePlanned(draft, taskId, this.deps.clock))
+  }
   async runOperation(id: string, executor: OperationExecutor, signal?: AbortSignal): Promise<ExternalOutcome> {
     const before = await this.deps.store.read(), op = own(before.operations, id)
     if (!op) reject('not_found', 'operation not found')
     if (op.state === 'confirmed' || op.state === 'failed') { if (!op.receipt) reject('invalid_config', 'terminal operation has no receipt'); return op.receipt }
-    if (op.state !== 'planned' || op.attempts !== 0 || op.receipt !== null) return this.reconcileOperation(id, executor)
-    if (!operationIsCurrent(before, op)) reject('stale_version', 'operation input moved before execution')
-    if (signal?.aborted) return this.evidence('failed', 'cancelled before execution; intent remains unexecuted')
-    const claimed = (await this.deps.store.transact(before.tip, draft => {
-      const current = own(draft.operations, id)
-      if (!current || current.state !== 'planned' || current.attempts !== 0 || !operationIsCurrent(draft, current)) reject('stale_version', 'operation claim moved')
-      current.state = 'in_flight'; current.attempts++; current.updatedAt = this.deps.clock.now()
-      current.lease = { ownerInstanceId: this.instanceId, expiresAt: new Date(Date.parse(this.deps.clock.now()) + 60_000).toISOString() }
-      return structuredClone(current)
-    })).value
+    if (!unstarted(op) || op.receipt !== null) return this.reconcileOperation(id, executor)
+    let claim: { kind: 'terminal'; outcome: ExternalOutcome } | { kind: 'inspect' } | { kind: 'execute'; op: Operation }
+    try {
+      claim = (await this.deps.store.transact(before.tip, draft => {
+        const current = own(draft.operations, id)
+        if (!current) reject('not_found', 'operation disappeared')
+        if (current.state === 'confirmed' || current.state === 'failed') {
+          if (!current.receipt) reject('invalid_config', 'terminal operation has no receipt')
+          return { kind: 'terminal' as const, outcome: current.receipt }
+        }
+        if (!unstarted(current) || current.receipt !== null) return { kind: 'inspect' as const }
+        const now = this.deps.clock.now()
+        if (!operationStampIsCurrent(draft, current) || signal?.aborted) {
+          const stale = !operationStampIsCurrent(draft, current)
+          const receipt = noEffectReceipt(now, stale ? 'superseded before execution; no effect attempted' : 'cancelled before execution; no effect attempted')
+          terminalizeUnstarted(current, receipt, stale, now)
+          return { kind: 'terminal' as const, outcome: receipt }
+        }
+        if (!operationIsCurrent(draft, current)) reject('stale_version', 'environment blocks initial execution')
+        current.state = 'in_flight'; current.attempts++; current.updatedAt = now
+        current.lease = { ownerInstanceId: this.instanceId, expiresAt: new Date(Date.parse(now) + 60_000).toISOString() }
+        return { kind: 'execute' as const, op: structuredClone(current) }
+      })).value
+    } catch (error) {
+      // A competing claim is never permission to execute again. Inspect its persisted evidence.
+      if (!(error instanceof BusinessError) && error instanceof Error && error.message.startsWith('stale_version:')) return this.reconcileOperation(id, executor)
+      throw error
+    }
+    if (claim.kind === 'terminal') return claim.outcome
+    if (claim.kind === 'inspect') return this.reconcileOperation(id, executor)
     let outcome: ExternalOutcome
-    try { outcome = externalOutcomeSchema.parse(await executor.execute(claimed, signal)) }
+    try { outcome = externalOutcomeSchema.parse(await executor.execute(claim.op, signal)) }
     catch { outcome = this.evidence('uncertain', 'executor interrupted or returned unverifiable evidence; inspect before any further action') }
-    return this.record(claimed, outcome)
+    return this.record(claim.op, outcome)
   }
   async reconcileOperation(id: string, executor: OperationExecutor): Promise<ExternalOutcome> {
-    const op = await this.get(id)
+    const snapshot = await this.deps.store.read()
+    let op = own(snapshot.operations, id)
+    if (!op) reject('not_found', 'operation not found')
+    if (unstarted(op) && !operationStampIsCurrent(snapshot, op)) {
+      const task = operationTask(snapshot, op)
+      if (task) { await this.supersedeStalePlanned(task.taskId); op = await this.get(id) }
+    }
     if (op.state === 'confirmed' || op.state === 'failed') { if (!op.receipt) reject('invalid_config', 'terminal operation has no receipt'); return op.receipt }
     let outcome: ExternalOutcome
     try { outcome = externalOutcomeSchema.parse(await executor.inspect(structuredClone(op))) }
     catch { outcome = this.evidence('uncertain', 'inspection supplied no conclusive evidence') }
     return this.record(op, outcome)
   }
+  private receiptPlan(snapshot: ProjectSnapshot, observed: Operation, outcome: ExternalOutcome): { op: Operation; stale: boolean; write: boolean; result: ExternalOutcome } {
+    const op = own(snapshot.operations, observed.operationId)
+    if (!op) reject('not_found', 'operation disappeared')
+    const stale = !evidenceInputsAreCurrent(snapshot, observed) || !sameStamp(op.stamp, observed.stamp) || op.requestDigest !== observed.requestDigest || digest(op.action ?? null) !== digest(observed.action ?? null) || digest(op.frozenRequest ?? null) !== digest(observed.frozenRequest ?? null)
+    const terminal = op.state === 'confirmed' || op.state === 'failed'
+    const result = stale ? this.evidence('uncertain', 'input stamp moved; late outcome retained as history only') : terminal ? op.receipt! : outcome
+    if (terminal && !stale) return { op, stale, write: false, result }
+    const last = op.history?.at(-1)
+    const nextState = stale ? terminal ? op.state : 'uncertain' : outcome.status === 'uncertain' ? op.state === 'in_flight' && op.receipt?.status !== 'pending' ? 'uncertain' : op.state : outcome.status === 'pending' ? 'in_flight' : outcome.status
+    const repeated = last?.stale === stale && outcomeIdentity(last.outcome) === outcomeIdentity(outcome)
+    return { op, stale, write: !(repeated && op.state === nextState), result }
+  }
   private async record(observed: Operation, outcome: ExternalOutcome): Promise<ExternalOutcome> {
     // A CAS failure permits only a fresh receipt transaction, never a repeated effect/inspection.
     for (let attempt = 0; attempt < 8; attempt++) {
       const before = await this.deps.store.read()
+      const plan = this.receiptPlan(before, observed, outcome)
+      if (!plan.write) return plan.result
       try {
         return (await this.deps.store.transact(before.tip, draft => {
-          const op = own(draft.operations, observed.operationId)
-          if (!op) reject('not_found', 'operation disappeared')
-          const stale = !operationIsCurrent(draft, observed) || !sameStamp(op.stamp, observed.stamp) || op.requestDigest !== observed.requestDigest
+          const { op, stale, result } = this.receiptPlan(draft, observed, outcome)
           const task = operationTask(draft, op), now = this.deps.clock.now()
           const eventId = this.deps.ids.next('event')
           if (task) put(draft.events, eventId, { eventId, taskKey: task.taskKey, type: stale ? 'operation.stale_result' : 'operation.receipt', revisionId: observed.stamp.revisionId, at: now, payload: { operationId: op.operationId, outcome, stamp: observed.stamp } })
           op.history = [...(op.history ?? []), { outcome, stale, recordedAt: now }]; op.updatedAt = now
-          // Another already confirmed observation wins; a weaker, slower observer cannot undo it.
-          if (op.state === 'confirmed' || op.state === 'failed') return stale ? this.evidence('uncertain', 'stale receipt retained as history only') : op.receipt!
-          if (stale) { op.state = 'uncertain'; return this.evidence('uncertain', 'input stamp moved; late outcome retained as history only') }
+          if (op.state === 'confirmed' || op.state === 'failed') return result
+          if (stale) { op.state = 'uncertain'; return result }
           if (outcome.status === 'uncertain') {
             if (op.state === 'in_flight' && op.receipt?.status !== 'pending') op.state = 'uncertain'
-            // Inconclusive inspection never erases an existing pending receipt or frozen request.
             return outcome
           }
           op.receipt = outcome

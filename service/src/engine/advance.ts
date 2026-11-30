@@ -20,6 +20,8 @@ export function createAdvance(deps: ApplicationDeps): (taskId: TaskId, actor: Ac
     const status = projectQuery(snapshot, { kind: 'status', taskId, cursor: null, limit: 10 }, actor)
     if (!status.ok) throw new BusinessError(status.error.code, status.error.message)
     const journal = new OperationJournal({ ...deps, actor })
+    await journal.supersedeStalePlanned(taskId)
+    snapshot = await deps.store.read()
     const active = Object.values(snapshot.operations).filter(op => operationTask(snapshot, op)?.taskId === taskId && nonTerminal(op))
     for (const op of active) {
       if (op.state === 'planned' && op.attempts === 0 && op.receipt === null) continue
@@ -28,7 +30,7 @@ export function createAdvance(deps: ApplicationDeps): (taskId: TaskId, actor: Ac
     snapshot = await deps.store.read()
     let result = projectQuery(snapshot, { kind: 'status', taskId, cursor: null, limit: 10 }, actor)
     if (!result.ok) throw new BusinessError(result.error.code, result.error.message)
-    if (result.projection.waitingFor !== 'operation_uncertain') {
+    if (result.projection.waitingFor !== 'operation_uncertain' && result.projection.blockers.length === 0) {
       const task = own(snapshot.localTasks, String(taskId))!, workflow = own(snapshot.workflows, task.taskKey)!
       const derived = deriveWorkflow(task, factsFromSnapshot(snapshot, task, workflow), snapshot.config.workflow)
       const actions = derived.actions.filter(action => !Object.values(snapshot.operations).some(op => operationTask(snapshot, op)?.taskId === taskId && (op.action?.actionId === action.actionId || nonTerminal(op))))
@@ -43,7 +45,8 @@ export function createAdvance(deps: ApplicationDeps): (taskId: TaskId, actor: Ac
     const projection = result.projection
     if (projection.workflowPhase === null || projection.taskVersion === null) reject('invalid_config', 'task projection lacks phase or version')
     // Later-stage executors remain explicit capability gates. The phase always comes from facts.
-    const needsExecution = ['checks', 'ready', 'awaiting_acceptance_material', 'merge_pending'].includes(projection.workflowPhase)
+    const environmentBlocked = projection.blockers.some(blocker => ['paused', 'stopped', 'conflict', 'closed_externally', 'external_change', 'uncertain_operation'].includes(blocker.code))
+    const needsExecution = !environmentBlocked && (projection.waitingFor === 'external' && ['checks', 'merge_pending'].includes(projection.workflowPhase) || projection.waitingFor === 'harness_dispatch' && projection.workflowPhase === 'awaiting_acceptance_material')
     const blockers = [...projection.blockers]
     if (needsExecution && projection.waitingFor !== 'operation_uncertain') blockers.push({ code: 'capability_missing', detail: 'workspace/check/publication/acceptance/merge execution is not available' })
     return progressSchema.parse({ taskId, taskVersion: projection.taskVersion, workflowPhase: projection.workflowPhase, waitingFor: needsExecution && projection.waitingFor !== 'operation_uncertain' ? 'external' : projection.waitingFor, blockers, needsDecision: projection.needsDecision, nextActions: projection.nextActions })

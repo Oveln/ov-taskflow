@@ -112,20 +112,36 @@ test('expected_business_rejections_are_results_and_unsupported_commands_name_cap
   assert.equal((await f.store.read()).tip, before.tip)
 })
 
-test('a4_advance_stub_preserves_derived_phase_and_cannot_execute', async () => {
+test('advance_transacts_for_missing_packets_and_rejects_non_coordinator', async t => {
+  const f = await setup(t)
+  await f.app.execute(createEnvelope(), actor)
+  const before = await f.store.read()
+  const progress = await f.app.advance(1, actor)
+  const after = await f.store.read()
+  assert.notEqual(after.tip, before.tip)
+  assert.equal(Object.values(after.operations).filter(op => op.action?.kind === 'dispatch_assignment' && op.state === 'planned').length, 1)
+  assert.equal(progress.waitingFor, 'harness_dispatch')
+  const { BusinessError } = await import('../src/domain/review.ts')
+  await assert.rejects(f.app.advance(1, { ...actor, role: 'review' }), error => error instanceof BusinessError && error.code === 'authorization_required')
+})
+
+test('advance_keeps_check_execution_capability_gate_without_fabricating_phase', async () => {
   const f = scenario()
-  const app = createApplication({ store: { read: async () => structuredClone(f.snapshot), transact: async () => { throw new Error('advance must not transact') } }, clock: { now: () => f.task.createdAt }, ids: { next: prefix => prefix }, backends: { get: () => { throw new Error('advance must not execute') } }, workspace: null, executor: null })
-  const status = await app.query({ kind: 'status', taskId: 1, cursor: null, limit: 1 }, f.lead)
-  assert.equal(status.ok && status.projection.workflowPhase, 'ready')
+  f.snapshot.workflows['task-1']!.checkAttempts = {}
+  const app = createApplication({ store: { read: async () => structuredClone(f.snapshot), transact: async () => { throw new Error('checks require a later executor') } }, clock: { now: () => f.task.createdAt }, ids: { next: prefix => prefix }, backends: { get: () => { throw new Error('no execution') } }, workspace: null, executor: null })
   const progress = await app.advance(1, f.lead)
+  assert.equal(progress.workflowPhase, 'checks'); assert.equal(progress.waitingFor, 'external')
   assert.ok(progress.blockers.some(blocker => blocker.code === 'capability_missing'))
-  assert.equal(progress.waitingFor, 'external')
   assert.deepEqual(progress.nextActions, [])
-  assert.equal(progress.workflowPhase, status.ok && status.projection.workflowPhase)
-  assert.notEqual(progress.workflowPhase, 'merge_pending')
-  assert.notEqual(progress.workflowPhase, 'delivered')
-  const after = await app.query({ kind: 'status', taskId: 1, cursor: null, limit: 1 }, f.lead)
-  assert.deepEqual(after, status)
+})
+
+test('advance_merge_pending_preserves_user_decision_wait', async () => {
+  const f = scenario({ policy: { acceptanceRequired: false } })
+  const app = createApplication({ store: { read: async () => structuredClone(f.snapshot), transact: async () => { throw new Error('user decision is required first') } }, clock: { now: () => f.task.createdAt }, ids: { next: prefix => prefix }, backends: { get: () => { throw new Error('no execution') } }, workspace: null, executor: null })
+  const progress = await app.advance(1, f.lead)
+  assert.equal(progress.workflowPhase, 'merge_pending')
+  assert.equal(progress.waitingFor, 'user_decision')
+  assert.ok(!progress.blockers.some(blocker => blocker.code === 'capability_missing'))
 })
 
 test('task_create_freezes_supplied_acceptance_plan_in_same_commit', async t => {

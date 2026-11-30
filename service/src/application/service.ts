@@ -91,14 +91,18 @@ export function createApplication(deps: ApplicationDeps): Application {
         const workflow = own(draft.workflows, task.taskKey)
         if (!workflow) throw new Error('domain_workflow_missing')
         const operationId = deps.ids.next('operation')
-        put(draft.operations, operationId, { operationId, requestDigest, stamp: { ...workflow.stamp }, target: { kind: 'task', nativeRef: task.backendRef, branchRef: null }, state: 'confirmed', completion: 'completed', attempts: 1, receipt: { status: 'confirmed', evidence: { source: 'git', detail: 'Local facts, workflow and request committed atomically', evidenceLevel: 'operator-attested', observedAt: now } }, owner: actor.principalId, createdAt: now, updatedAt: now })
+        put(draft.operations, operationId, { operationId, requestDigest, stamp: { ...workflow.stamp }, target: { kind: 'task', nativeRef: task.backendRef, branchRef: null }, state: 'confirmed', completion: command.kind === 'advance' ? 'accepted' : 'completed', attempts: 1, receipt: { status: 'confirmed', evidence: { source: 'git', detail: 'Local facts, workflow and request committed atomically', evidenceLevel: 'operator-attested', observedAt: now } }, owner: actor.principalId, createdAt: now, updatedAt: now })
         const queried = projectQuery(draft, { kind: 'status', taskId: task.taskId, cursor: null, limit: 10 }, actor)
         if (!queried.ok) throw new Error('accepted_task_projection_failed')
         const result: CommandResult = { ok: true, data: { taskId: task.taskId, taskKey: task.taskKey, operationId, status: command.kind === 'advance' ? 'accepted' : 'completed', operationIds: actionOperations.map(op => op.operationId), packets: actionOperations.filter(op => op.action?.kind === 'dispatch_assignment' && op.state === 'planned').map(op => ({ operationId: op.operationId, action: op.action!, request: op.frozenRequest! })) }, projection: queried.projection }
         put(draft.requests, key, { requestId: envelope.requestId, digest: requestDigest, actorId: actor.principalId, taskId: task.taskId, operationId, operationIds: actionOperations.map(op => op.operationId), result })
         return result
       })
-      if (command.kind === 'advance') await advance(command.taskId, actor)
+      if (command.kind === 'advance') {
+        // Intent and its response are already committed. Reconciliation failure cannot undo acceptance.
+        try { await advance(command.taskId, actor) } catch { /* A later advance/query resumes from the persisted intent. */ }
+      }
+
       return transaction.value
     } catch (error) {
       if (error instanceof BusinessError) return failure(error.code, error.message)
