@@ -1,8 +1,10 @@
 import type { Application, ApplicationDeps, CommandEnvelope, CommandResult, Query, QueryResult, WorkspacePort } from '../contracts/commands.ts'
 import { commandEnvelopeSchema, commandResultSchema } from '../contracts/commands.ts'
 import type { ProjectSnapshot } from '../contracts/backend.ts'
-import type { ActorContext, Operation, Task, Transition, WorkflowState } from '../contracts/model.ts'
+import type { ActorContext, JsonValue, Operation, Task, Transition, WorkflowState } from '../contracts/model.ts'
 import { actorContextSchema, taskSchema, workflowStateSchema } from '../contracts/model.ts'
+import type { ContinuationPacket } from './assignments.ts'
+import { planAssignmentCommand, planFeedbackContinuation } from './assignments.ts'
 import { LocalTaskBackend } from '../backends/local/index.ts'
 import { decide } from '../domain/decisions.ts'
 import { boundAssignment, BusinessError, digest, own, put, reject } from '../domain/review.ts'
@@ -11,7 +13,7 @@ import { currentStamp, deriveWorkflow, factsFromSnapshot } from '../domain/workf
 import { applyTransition, prepareActions, sameStamp } from '../engine/operations.ts'
 import { createAdvance } from '../engine/advance.ts'
 
-const supported = new Set(['task.create', 'task.update', 'feedback', 'design.submit', 'delivery.submit', 'decision.record', 'review.submit', 'control', 'advance'])
+const supported = new Set(['task.create', 'task.update', 'feedback', 'assignment.transition', 'design.submit', 'delivery.submit', 'decision.record', 'review.submit', 'control', 'advance'])
 const known = new Set([...supported, 'task.adopt', 'assignment.transition', 'design.submit', 'delivery.submit', 'acceptance.submit', 'check.run', 'advance'])
 function failure(code: BusinessError['code'], message: string): CommandResult { return { ok: false, error: { code, message, detail: null }, projection: null } }
 function authorizeCreate(actor: ActorContext, snapshot: ProjectSnapshot): void { if (actor.role !== 'coordinator' || !actor.scopes.includes('*') && !actor.scopes.includes('project:' + snapshot.project.projectId)) reject('authorization_required', 'coordinator with project scope required for task.create') }
@@ -69,7 +71,9 @@ export function createApplication(deps: ApplicationDeps): Application {
           if (noChange.entityChanges.length === 0) {
             const result = projectQuery(snapshot, { kind: 'status', taskId: command.taskId, cursor: null, limit: 10 }, actor)
             if (!result.ok) return result
-            return { ok: true, data: { taskId: command.taskId, duplicateSource: true }, projection: result.projection }
+            // A replayed source still returns the original continuation identity; nothing is re-applied.
+            const continuation = planFeedbackContinuation(structuredClone(snapshot), command, { now: deps.clock.now(), nextOperationId: () => deps.ids.next('operation'), nextEventId: () => deps.ids.next('event') })
+            return { ok: true, data: { taskId: command.taskId, duplicateSource: true, continuation, operationIds: [] } as unknown as JsonValue, projection: result.projection }
           }
         }
       }
@@ -78,6 +82,8 @@ export function createApplication(deps: ApplicationDeps): Application {
         const now = deps.clock.now()
         let task: Task
         let actionOperations: Operation[] = []
+        let assignmentData: JsonValue | null = null
+        let continuation: ContinuationPacket | null = null
         if (command.kind === 'task.create') {
           authorizeCreate(actor, draft)
           if (!command.title.trim()) reject('invalid_request', 'title cannot be blank')
@@ -101,14 +107,20 @@ export function createApplication(deps: ApplicationDeps): Application {
           const currentTask = own(draft.localTasks, String(command.taskId)), currentWorkflow = currentTask && own(draft.workflows, currentTask.taskKey)
           if (!currentTask) reject('not_found', 'task not found')
           if (!currentWorkflow) reject('invalid_config', 'task workflow missing')
-          let transition: Transition
-          if (command.kind === 'advance') {
-            if (actor.role !== 'coordinator' || !actor.scopes.includes('*') && !actor.scopes.includes('project:' + draft.project.projectId) && !actor.scopes.includes('task:' + command.taskId)) reject('authorization_required', 'advance requires coordinator with task scope')
-            const stamp = currentStamp(currentTask, factsFromSnapshot(draft, currentTask, currentWorkflow))
-            if (!envelope.expectedVersion || !sameStamp(envelope.expectedVersion, stamp)) reject('stale_version', 'advance inputs moved')
-            transition = { entityChanges: [], events: [], actions: deriveWorkflow(currentTask, factsFromSnapshot(draft, currentTask, currentWorkflow), draft.config.workflow).actions }
-          } else transition = decide(draft, verifiedEnvelope, actor, { now, idSeed: deps.ids.next('transition') })
-          applyTransition(draft, transition)
+          let transition: Transition = { entityChanges: [], events: [], actions: [] }
+          if (command.kind === 'assignment.transition') {
+            // Prepare/ack/start/resume/fail/cancel: identity is derived from the persisted assignment
+            // and the verified actor, never from the caller's role or session strings.
+            assignmentData = planAssignmentCommand(draft, envelope, actor, { now, nextOperationId: () => deps.ids.next('operation'), nextEventId: () => deps.ids.next('event') })
+          } else {
+            if (command.kind === 'advance') {
+              if (actor.role !== 'coordinator' || !actor.scopes.includes('*') && !actor.scopes.includes('project:' + draft.project.projectId) && !actor.scopes.includes('task:' + command.taskId)) reject('authorization_required', 'advance requires coordinator with task scope')
+              const stamp = currentStamp(currentTask, factsFromSnapshot(draft, currentTask, currentWorkflow))
+              if (!envelope.expectedVersion || !sameStamp(envelope.expectedVersion, stamp)) reject('stale_version', 'advance inputs moved')
+              transition = { entityChanges: [], events: [], actions: deriveWorkflow(currentTask, factsFromSnapshot(draft, currentTask, currentWorkflow), draft.config.workflow).actions }
+            } else transition = decide(draft, verifiedEnvelope, actor, { now, idSeed: deps.ids.next('transition') })
+            applyTransition(draft, transition)
+          }
           if (command.kind === 'delivery.submit') {
             const updated = own(draft.workflows, currentTask.taskKey)!
             const revision = own(updated.deliveries, updated.stamp.revisionId!)!
@@ -117,7 +129,11 @@ export function createApplication(deps: ApplicationDeps): Application {
             const id = prior?.localPullRequestId ?? deps.ids.next('pull-request')
             put(draft.localPullRequests, id, { localPullRequestId: id, taskKey: currentTask.taskKey, backendRef: prior?.backendRef ?? { type: 'local', instance: draft.project.projectId, project: draft.project.projectId, objectType: 'pr', nativeId: id }, sourceBranch: revision.branch, targetRef: revision.targetRef, head: revision.head, baseOid: revision.baseOid, state: 'open', createdAt: prior?.createdAt ?? now, updatedAt: now })
           }
-          actionOperations = prepareActions(draft, envelope, transition, { actor, clock: deps.clock, ids: deps.ids })
+          actionOperations = command.kind === 'assignment.transition' ? [] : prepareActions(draft, envelope, transition, { actor, clock: deps.clock, ids: deps.ids })
+          if (command.kind === 'feedback') {
+            // The continuation reuses the planned dispatch intent prepared above instead of adding a second ledger.
+            continuation = planFeedbackContinuation(draft, command, { now, nextOperationId: () => deps.ids.next('operation'), nextEventId: () => deps.ids.next('event') }, actionOperations)
+          }
           const changed = own(draft.localTasks, String(command.taskId))
           if (!changed) throw new Error('domain_task_missing')
           task = changed
@@ -128,7 +144,10 @@ export function createApplication(deps: ApplicationDeps): Application {
         put(draft.operations, operationId, { operationId, requestDigest, stamp: { ...workflow.stamp }, target: { kind: 'task', nativeRef: task.backendRef, branchRef: null }, state: 'confirmed', completion: command.kind === 'advance' ? 'accepted' : 'completed', attempts: 1, receipt: { status: 'confirmed', evidence: { source: 'git', detail: 'Local facts, workflow and request committed atomically', evidenceLevel: 'operator-attested', observedAt: now } }, owner: actor.principalId, createdAt: now, updatedAt: now })
         const queried = projectQuery(draft, { kind: 'status', taskId: task.taskId, cursor: null, limit: 10 }, actor)
         if (!queried.ok) throw new Error('accepted_task_projection_failed')
-        const result: CommandResult = { ok: true, data: { taskId: task.taskId, taskKey: task.taskKey, operationId, status: command.kind === 'advance' ? 'accepted' : 'completed', operationIds: actionOperations.map(op => op.operationId), packets: actionOperations.filter(op => op.action?.kind === 'dispatch_assignment' && op.state === 'planned').map(op => ({ operationId: op.operationId, action: op.action!, request: op.frozenRequest! })) }, projection: queried.projection }
+        const responseData = (assignmentData ?? (continuation !== null
+          ? { taskId: task.taskId, duplicateSource: false, continuation, operationIds: actionOperations.map(op => op.operationId) }
+          : { taskId: task.taskId, taskKey: task.taskKey, operationId, status: command.kind === 'advance' ? 'accepted' : 'completed', operationIds: actionOperations.map(op => op.operationId), packets: actionOperations.filter(op => op.action?.kind === 'dispatch_assignment' && op.state === 'planned').map(op => ({ operationId: op.operationId, action: op.action!, request: op.frozenRequest! })) })) as unknown as JsonValue
+        const result: CommandResult = { ok: true, data: responseData, projection: queried.projection }
         put(draft.requests, key, { requestId: envelope.requestId, digest: requestDigest, actorId: actor.principalId, taskId: task.taskId, operationId, operationIds: actionOperations.map(op => op.operationId), result })
         return result
       })

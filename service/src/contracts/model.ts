@@ -119,6 +119,26 @@ export const versionStampSchema = z.strictObject({
 })
 export type VersionStamp = z.infer<typeof versionStampSchema>
 
+/**
+ * Local capability scope: one bearer credential bound to one assignment version, role and session.
+ * CapabilityStore persists only its hash plus this scope; it never enters the Git ledger.
+ */
+export const assignmentScopeSchema = z.strictObject({
+  projectId: idSchema,
+  taskId: taskIdSchema,
+  taskKey: taskKeySchema,
+  role: roleSchema,
+  assignmentId: idSchema,
+  principalId: idSchema,
+  reviewerId: idSchema.nullable(),
+  writerId: idSchema,
+  sessionRef: sessionRefSchema.nullable(),
+  evidenceLevel: evidenceLevelSchema,
+  stamp: versionStampSchema,
+  expiresAt: timestampSchema.nullable(),
+})
+export type AssignmentScope = z.infer<typeof assignmentScopeSchema>
+
 /** Read-only observation of a native task; never a second writable authority. */
 export const nativeTaskSchema = z.strictObject({
   ref: backendRefSchema,
@@ -280,6 +300,7 @@ export type AssignmentState = z.infer<typeof assignmentStateSchema>
 
 export const assignmentSchema = z.strictObject({
   assignmentId: idSchema,
+  operationId: idSchema.optional(),
   workspaceId: idSchema.optional(),
   principalId: idSchema.optional(),
   reviewerId: idSchema.nullable().optional(),

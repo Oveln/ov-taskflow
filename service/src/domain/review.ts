@@ -30,9 +30,26 @@ export function independentReviewer(workflow: WorkflowState, assignment: Assignm
   const implementer = delivery?.assignmentId ? own(workflow.assignments, delivery.assignmentId) : undefined
   return !!implementer && implementer.role === 'implement' && !!implementer.principalId && !!assignment.principalId && assignment.principalId !== implementer.principalId && assignment.sessionRef !== null && implementer.sessionRef !== null && !sameSession(assignment.sessionRef, implementer.sessionRef)
 }
-export function boundAssignment(workflow: WorkflowState, actor: ActorContext, role: Assignment['role'], stamp: VersionStamp): Assignment {
+export interface BoundAssignmentOptions {
+  /** Lifecycle states that may act; defaults to the accepted/running dispatch states. */
+  states?: readonly Assignment['state'][]
+  /** A freshly prepared assignment has no session yet; the capability may bind it on acknowledgement. */
+  allowUnboundSession?: boolean
+}
+/**
+ * The single actor authorization path: the caller-supplied role/assignment strings are ignored and
+ * identity is derived from the persisted assignment + already-verified ActorContext.
+ */
+export function boundAssignment(workflow: WorkflowState, actor: ActorContext, role: Assignment['role'], stamp: VersionStamp, options: BoundAssignmentOptions = {}): Assignment {
   const assignment = actor.assignmentId === null ? undefined : own(workflow.assignments, actor.assignmentId)
-  if (actor.role !== role || !assignment || assignment.taskKey !== workflow.taskKey || assignment.role !== role || assignment.principalId !== actor.principalId || !sameSession(assignment.sessionRef, actor.sessionRef) || !['accepted', 'running'].includes(assignment.state) || !stampMatches(assignment.stamp, stamp, role === 'review' || role === 'acceptance')) reject('authorization_required', 'actor must match a current bound ' + role + ' assignment')
+  const states = options.states ?? ['accepted', 'running']
+  const sessionMatches = assignment === undefined
+    ? false
+    : assignment.sessionRef === null
+      ? actor.sessionRef === null || options.allowUnboundSession === true
+      : sameSession(assignment.sessionRef, actor.sessionRef)
+  if (actor.role !== role || !assignment || assignment.taskKey !== workflow.taskKey || assignment.role !== role || assignment.principalId !== actor.principalId || !sessionMatches || !states.includes(assignment.state) || !stampMatches(assignment.stamp, stamp, role === 'review' || role === 'acceptance')) reject('authorization_required', 'actor must match a current bound ' + role + ' assignment')
+  if (!evidenceAtLeast(actor.evidenceLevel, assignment.evidenceLevel)) reject('authorization_required', 'actor evidence is below the persisted assignment scope')
   return assignment
 }
 function latestReview(workflow: WorkflowState, stamp: VersionStamp, policy: WorkflowPolicy, reviewerId: string): Review | undefined {
@@ -72,5 +89,7 @@ export function submitReview(workflow: WorkflowState, command: Extract<Command, 
   }
   const review: Review = { reviewId, taskKey: workflow.taskKey, revisionId: command.revisionId, assignmentId: assignment.assignmentId, verdict: command.verdict, findingIds, stamp: { ...stamp }, policyDigest: digest(policy), evidenceLevel: command.evidenceLevel, submittedAt: now }
   put(workflow.reviews, reviewId, review)
+  assignment.state = 'submitted'
+  assignment.updatedAt = now
   return review
 }

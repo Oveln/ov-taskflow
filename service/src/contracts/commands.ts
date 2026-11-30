@@ -181,18 +181,33 @@ const feedbackCommand = z.strictObject({
   targetRole: roleSchema,
 })
 
-export const assignmentActionSchema = z.enum(['prepare', 'ack', 'start', 'fail', 'cancel'])
+export const assignmentActionSchema = z.enum(['prepare', 'ack', 'start', 'resume', 'fail', 'cancel'])
 export type AssignmentAction = z.infer<typeof assignmentActionSchema>
 
-const assignmentTransitionCommand = z.strictObject({
-  kind: z.literal('assignment.transition'),
-  action: assignmentActionSchema,
-  taskId: taskIdSchema,
-  assignmentId: idSchema,
-  role: roleSchema,
-  sessionRef: sessionRefSchema.nullable(),
-  reason: z.string().min(1).nullable(),
-})
+/**
+ * prepare generates the assignment and operation identity; a caller never chooses it.
+ * ack/start/resume/fail carry the assignment identity and are authorized from the persisted
+ * assignment + verified capability, not from the caller-supplied role/session strings here.
+ */
+const assignmentTransitionCommand = z
+  .strictObject({
+    kind: z.literal('assignment.transition'),
+    action: assignmentActionSchema,
+    taskId: taskIdSchema,
+    assignmentId: idSchema.nullable(),
+    reviewerId: idSchema.nullable(),
+    role: roleSchema,
+    sessionRef: sessionRefSchema.nullable(),
+    reason: z.string().min(1).nullable(),
+  })
+  .superRefine((value, ctx) => {
+    if (value.action === 'prepare' && value.assignmentId !== null) {
+      ctx.addIssue({ code: 'custom', message: 'prepare generates the assignmentId; callers must not supply one', path: ['assignmentId'] })
+    }
+    if (value.action !== 'prepare' && value.assignmentId === null) {
+      ctx.addIssue({ code: 'custom', message: 'assignment.transition requires the assignmentId except when preparing', path: ['assignmentId'] })
+    }
+  })
 
 const designSubmitCommand = z.strictObject({
   kind: z.literal('design.submit'),
@@ -351,6 +366,11 @@ export interface Clock {
 
 export interface IdSource {
   next(prefix: string): string
+}
+
+/** Bearer-secret entropy is injected too: business code never reads ambient randomness. */
+export interface SecretSource {
+  nextSecret(): string
 }
 
 /**

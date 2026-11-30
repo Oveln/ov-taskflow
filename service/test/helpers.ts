@@ -14,6 +14,8 @@ import { createApplication } from '../src/application/service.ts'
 import { GitProjectStore, initializeProject } from '../src/infrastructure/git/store.ts'
 import { locateRepository } from '../src/infrastructure/git/repository.ts'
 import { WorkspaceManager } from '../src/infrastructure/workspaces.ts'
+import { CapabilityStore } from '../src/server/auth.ts'
+import { createAssignmentService } from '../src/application/assignments.ts'
 import type { Command, CommandKind, ApplicationDeps, WorkspaceAction } from '../src/contracts/commands.ts'
 import type { Role } from '../src/contracts/model.ts'
 import { currentStamp, factsFromSnapshot } from '../src/domain/workflow.ts'
@@ -113,6 +115,10 @@ export async function applicationFixture(t: TestContext, options: ApplicationFix
   const workspace = new WorkspaceManager(deps)
   const applicationDeps: ApplicationDeps = { ...deps, workspace, executor: null, backends: { get: () => { throw new Error('fixture has no remote backend') } } }
   const app = createApplication(applicationDeps)
+  let secretCount = 0
+  const secrets = { nextSecret: () => 'fixture-capability-' + String(++secretCount).padStart(2, '0') + '-' + 'w'.repeat(40) }
+  const capabilities = new CapabilityStore({ directory: join(repo.root, '.taskflow-capabilities'), clock, ids, secrets })
+  const assignments = createAssignmentService({ store, clock, ids, capabilities, execute: (envelope, actor) => app.execute(envelope, actor) })
   const actors: Record<Exclude<Role, 'coordinator'>, ActorContext> = Object.fromEntries(['design', 'implement', 'review', 'acceptance'].map(role => [role, { principalId: role + '-principal', role, assignmentId: role + '-assignment', scopes: ['task:1'], evidenceLevel: 'assignment-scoped', sessionRef: { harness: 'fixture', installation: 'test', session: role } }])) as Record<Exclude<Role, 'coordinator'>, ActorContext>
   async function task(taskId = 1) { return (await store.read()).localTasks[String(taskId)]! }
   async function workflow(taskId = 1) { const s = await store.read(); return s.workflows[s.localTasks[String(taskId)]!.taskKey]! }
@@ -143,7 +149,7 @@ export async function applicationFixture(t: TestContext, options: ApplicationFix
     })
     return area
   }
-  return { app, repo, identity: servingIdentity, lead, actors, workspace, deps, store, now, task, workflow, call, intent, prepare }
+  return { app, repo, identity: servingIdentity, lead, actors, workspace, deps, store, now, task, workflow, call, intent, prepare, capabilities, assignments, secrets }
 }
 export type ApplicationFixture = Awaited<ReturnType<typeof applicationFixture>>
 

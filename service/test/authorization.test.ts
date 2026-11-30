@@ -1,0 +1,169 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+import { CapabilityStore } from '../src/server/auth.ts'
+import type { CapabilitySecret } from '../src/server/auth.ts'
+import type { TestContext } from 'node:test'
+import type { AssignmentScope } from '../src/contracts/model.ts'
+import type { CommandEnvelope } from '../src/contracts/commands.ts'
+import { actorContextSchema } from '../src/contracts/model.ts'
+import { decide } from '../src/domain/decisions.ts'
+import { scenario } from './helpers.ts'
+
+const NOW = '2026-11-30T12:00:00Z'
+
+function session(id: string) {
+  return { harness: 'fixture', installation: 'test', session: id }
+}
+
+function scope(overrides: Partial<AssignmentScope> = {}): AssignmentScope {
+  return {
+    projectId: 'project',
+    taskId: 1,
+    taskKey: 'task-1',
+    role: 'implement',
+    assignmentId: 'implement-assignment',
+    principalId: 'implementer',
+    reviewerId: null,
+    writerId: 'writer-a',
+    sessionRef: session('implement'),
+    evidenceLevel: 'assignment-scoped',
+    stamp: { taskVersion: 1, requirementsVersion: 1, feedbackVersion: 0, configRevision: 0, designHash: null, revisionId: 'revision-1', head: 'b'.repeat(40), targetRef: 'refs/heads/main', baseOid: 'a'.repeat(40) },
+    expiresAt: null,
+    ...overrides,
+  }
+}
+
+function storeFixture(t: TestContext) {
+  const directory = mkdtempSync(join(tmpdir(), 'taskflow-capability-'))
+  t.after(() => rmSync(directory, { recursive: true, force: true }))
+  let id = 0
+  let secret = 0
+  const clock = { now: () => NOW }
+  const ids = { next: (prefix: string) => prefix + '-' + ++id }
+  const secrets = { nextSecret: () => 'test-capability-secret-' + String(++secret).padStart(2, '0') + '-' + 'z'.repeat(40) }
+  const store = new CapabilityStore({ directory, clock, ids, secrets })
+  const reopen = (now = NOW) => new CapabilityStore({ directory, clock: { now: () => now }, ids, secrets })
+  return { directory, clock, ids, seals: secrets, store, reopen }
+}
+
+function reviewEnvelope(f: ReturnType<typeof scenario>, evidenceLevel: 'host-verified' | 'assignment-scoped' | 'operator-attested' = 'assignment-scoped', requestId = 'spoofed-review-1'): CommandEnvelope {
+  return {
+    schemaVersion: 1,
+    requestId,
+    expectedVersion: { ...f.facts.workflow.stamp },
+    command: { kind: 'review.submit', taskId: 1, revisionId: 'revision-1', verdict: 'approve', findings: [], resolutions: [], evidenceLevel },
+  }
+}
+
+test('capability_store_persists_only_a_hash_and_verifies_after_restart', async (t) => {
+  const f = storeFixture(t)
+  const issued: CapabilitySecret = await f.store.issue(scope())
+  assert.ok(issued.secret.length >= 32)
+  assert.equal(issued.scope.assignmentId, 'implement-assignment')
+
+  const names = readdirSync(f.directory).filter((name) => name.endsWith('.json'))
+  assert.equal(names.length, 1)
+  const raw = readFileSync(join(f.directory, names[0]!), 'utf8')
+  assert.equal(raw.includes(issued.secret), false, 'raw bearer secret must never be persisted')
+  const record = JSON.parse(raw)
+  assert.equal(record.secret, undefined)
+  assert.equal(record.secretHash, createHash('sha256').update(issued.secret).digest('hex'))
+  assert.equal(record.scope.assignmentId, 'implement-assignment')
+
+  // A fresh process (new instance over the same directory) can still verify the bearer token.
+  const actor = await f.reopen().verify(issued.secret)
+  assert.equal(actorContextSchema.safeParse(actor).success, true)
+  assert.equal(actor.role, 'implement')
+  assert.equal(actor.assignmentId, 'implement-assignment')
+  assert.equal(actor.principalId, 'implementer')
+  assert.equal(actor.evidenceLevel, 'assignment-scoped')
+  assert.deepEqual([...actor.scopes].sort(), ['project:project', 'task:1'])
+
+  await assert.rejects(() => f.reopen().verify('forged-secret-' + 'q'.repeat(40)), /authorization_required/)
+  if (process.platform !== 'win32') {
+    assert.equal(statSync(f.directory).mode & 0o077, 0, 'capability directory must not be group/world accessible')
+    assert.equal(statSync(join(f.directory, names[0]!)).mode & 0o077, 0, 'capability file must not be group/world accessible')
+  }
+})
+
+test('expired_and_revoked_capabilities_are_refused', async (t) => {
+  const f = storeFixture(t)
+  const expiring = await f.store.issue(scope({ assignmentId: 'expired-assignment', expiresAt: '2026-11-30T13:00:00Z' }))
+  assert.equal((await f.store.verify(expiring.secret)).assignmentId, 'expired-assignment')
+  await assert.rejects(() => f.reopen('2026-11-30T14:00:00Z').verify(expiring.secret), /authorization_required/)
+
+  const live = await f.store.issue(scope({ assignmentId: 'revokable-assignment', expiresAt: null }))
+  assert.equal((await f.store.verify(live.secret)).assignmentId, 'revokable-assignment')
+  assert.equal(await f.store.revokeAssignment('revokable-assignment'), 1)
+  await assert.rejects(() => f.store.verify(live.secret), /authorization_required/)
+})
+
+test('handover_invalidates_the_previous_owner_capability', async (t) => {
+  const f = storeFixture(t)
+  const issued = await f.store.issue(scope({ writerId: 'writer-a' }))
+  assert.equal((await f.store.verify(issued.secret, { projectId: 'project', writerId: 'writer-a' })).principalId, 'implementer')
+  await assert.rejects(() => f.store.verify(issued.secret, { projectId: 'project', writerId: 'writer-b' }), /authorization_required/)
+  await assert.rejects(() => f.store.verify(issued.secret, { projectId: 'other-project', writerId: 'writer-a' }), /authorization_required/)
+
+  const old = await f.store.issue(scope({ writerId: 'writer-old', assignmentId: 'old-owner-assignment' }))
+  assert.equal(await f.store.revokeWriter('writer-old'), 1)
+  await assert.rejects(() => f.store.verify(old.secret), /authorization_required/)
+  const next = await f.store.issue(scope({ writerId: 'writer-new', assignmentId: 'new-owner-assignment' }))
+  assert.equal((await f.store.verify(next.secret)).assignmentId, 'new-owner-assignment')
+})
+
+test('implementer_cannot_review_or_verify', async (t) => {
+  const f = storeFixture(t)
+  const issued = await f.store.issue(scope())
+  const actor = await f.store.verify(issued.secret)
+  assert.equal(actor.role, 'implement')
+
+  const snapshot = scenario()
+  const command = reviewEnvelope(snapshot, 'assignment-scoped', 'implementer-review-1')
+  assert.throws(() => decide(snapshot.snapshot, command, snapshot.implementer), /authorization_required/)
+  assert.throws(() => decide(snapshot.snapshot, command, actor), /authorization_required/)
+
+  // A resolution is a review-line action; a role/assignment mismatch must never verify it.
+  const g = scenario()
+  g.facts.workflow.findings.finding = {
+    findingId: 'finding', taskKey: 'task-1', reviewId: 'review-behavior', revisionId: 'revision-1', severity: 'major',
+    summary: 'bug', evidence: null, status: 'fixed', repairIntent: 'repair', fixedInRevisionId: 'revision-1',
+    createdAt: g.task.createdAt, updatedAt: g.task.updatedAt,
+  }
+  const verifyCommand = reviewEnvelope(g, 'assignment-scoped', 'implementer-verify-1')
+  if (verifyCommand.command.kind !== 'review.submit') throw new Error('fixture')
+  verifyCommand.command.resolutions = [{ findingId: 'finding', status: 'verified', note: 'self-verified' }]
+  assert.throws(() => decide(g.snapshot, verifyCommand, g.implementer), /authorization_required/)
+  assert.throws(() => decide(g.snapshot, verifyCommand, actor), /authorization_required/)
+})
+
+test('spoofed_session_does_not_upgrade_evidence', async (t) => {
+  const f = storeFixture(t)
+  const review = await f.store.issue(scope({
+    role: 'review', assignmentId: 'review-behavior', principalId: 'reviewer-behavior', reviewerId: 'behavior',
+    sessionRef: session('review-behavior'), evidenceLevel: 'assignment-scoped',
+  }))
+  const verified = await f.store.verify(review.secret)
+  assert.equal(verified.role, 'review')
+  assert.equal(verified.evidenceLevel, 'assignment-scoped')
+
+  const snapshot = scenario()
+  // The caller cannot award itself a stronger provenance than the verified capability carries.
+  assert.throws(() => decide(snapshot.snapshot, reviewEnvelope(snapshot, 'host-verified'), verified), /authorization_required/)
+  // A forged session reference cannot be substituted for the bound reviewer session.
+  assert.throws(() => decide(snapshot.snapshot, reviewEnvelope(snapshot, 'assignment-scoped'), { ...verified, sessionRef: session('other') }), /authorization_required/)
+  // Caller-supplied role/assignment strings cannot turn an implementer into a reviewer.
+  assert.throws(() => decide(snapshot.snapshot, reviewEnvelope(snapshot, 'assignment-scoped'), { ...verified, role: 'implement', assignmentId: 'implement' }), /authorization_required/)
+
+  // A shared operator-attested credential is reported as operator-attested and never upgraded.
+  const shared = await f.store.issue(scope({
+    role: 'review', assignmentId: 'review-quality', principalId: 'reviewer-quality', reviewerId: 'quality',
+    sessionRef: session('review-quality'), evidenceLevel: 'operator-attested',
+  }))
+  assert.equal((await f.store.verify(shared.secret)).evidenceLevel, 'operator-attested')
+})
