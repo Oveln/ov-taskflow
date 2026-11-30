@@ -76,7 +76,7 @@
 
 ## 3. 首次实现时固定的工具链
 
-2026-11-30 已读取官方包元数据；实现使用下列 exact 版本并提交独立 `service/pnpm-lock.yaml`：运行依赖 `@modelcontextprotocol/server@2.4.0`、`@modelcontextprotocol/node@2.1.2`、`zod@4.6.7`；开发依赖 `@modelcontextprotocol/client@2.4.0`、`typescript@7.0.2`、`@types/node@24.10.0`、`@playwright/test@1.65.1`、`esbuild@0.28.2`；开发包管理器 `pnpm@12.23.0`。Node adapter 有独立版本号，不能误写为 2.4.0。不安装 Express 或 React。
+2026-11-30 已读取官方包元数据；实现使用下列 exact 版本并提交独立 `service/pnpm-lock.yaml`：运行依赖 `@modelcontextprotocol/server@2.4.0`、`@modelcontextprotocol/node@2.1.2`、`zod@4.6.7`；开发依赖 `@modelcontextprotocol/client@2.4.0`、`typescript@7.0.2`、`@types/node@24.10.0`、`@playwright/test@1.65.1`、`esbuild@0.28.2`；开发包管理器 `pnpm@11.28.5`（2026-11-30 执行裁定：12.23.0 自管理需要沙箱外全局锁，采用已验证可运行版本；不全局安装新管理器）。Node adapter 有独立版本号，不能误写为 2.4.0。不安装 Express 或 React。
 
 实际安装由 A1 在隔离工作区执行，不在编写计划时执行。运行时只使用编译 JS；测试可由 Node 24 的类型擦除运行限定为 erasable TS 的源码。`tsconfig` 使用 NodeNext、strict、erasableSyntaxOnly、rewriteRelativeImportExtensions；Web 单独 DOM / ES module 配置。测试必须同时 typecheck，不能把类型擦除当类型正确。
 
