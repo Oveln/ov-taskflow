@@ -154,23 +154,50 @@ function classifyToken(token: string): 'flag' | 'write' | 'nonwrite' | 'unknown'
   return 'unknown'
 }
 
+function sameEntryPath(line: string, path: string): { matched: boolean; rest: string } {
+  const trimmedLine = line.trim()
+  const trimmedPath = path.trim()
+  if (!trimmedLine.toLowerCase().startsWith(trimmedPath.toLowerCase())) return { matched: false, rest: '' }
+  const rest = trimmedLine.slice(trimmedPath.length)
+  if (rest.length > 0 && !/^\s/u.test(rest)) return { matched: false, rest: '' }
+  return { matched: true, rest: rest.trim() }
+}
+
+/** icacls prints exactly these summary records; anything else that is not an ACE must fail closed. */
+const ACL_FOOTERS: readonly RegExp[] = [
+  /^Successfully processed \d+ files?(?:; Failed processing \d+ files?)?\.?$/iu,
+  /^Failed processing \d+ files?\.?$/iu,
+]
+
+function isAclFooter(line: string): boolean {
+  return ACL_FOOTERS.some((pattern) => pattern.test(line.trim()))
+}
+
 /**
- * Parse one icacls output. Every parenthesised token is a marker or a (possibly comma separated)
- * concrete right; unknown tokens and unparsable lines are reported as errors so callers fail closed.
+ * Parse one icacls output. Only blank lines, the echoed path/header line and icacls summary footers
+ * are ignorable; every other line must be a well-formed ACE. Parenthesised tokens are markers or
+ * comma-separated concrete rights; unknown tokens, malformed lines and unparsable principals make
+ * the whole output an error so callers fail closed instead of trusting a partially understood DACL.
  */
 export function parseWindowsAcl(path: string, output: string): AclParseResult {
-  const lines = output.replaceAll('\r\n', '\n').split('\n').filter((line) => line.trim().length > 0)
+  const lines = output.replaceAll('\r\n', '\n').split('\n')
+  if (lines.every((line) => line.trim().length === 0)) return { aces: [], error: 'ACL output is empty' }
   const aces: ParsedAce[] = []
-  for (let index = 0; index < lines.length; index += 1) {
-    let line = lines[index]!
-    if (index === 0) {
-      if (!line.toLowerCase().startsWith(path.toLowerCase())) return { aces: [], error: 'ACL output does not start with the requested path' }
-      line = line.slice(path.length).trim()
-      if (line.length === 0) return { aces: [], error: 'ACL output has no entries' }
+  let headerSeen = false
+  for (const raw of lines) {
+    const trimmed = raw.trim()
+    if (trimmed.length === 0) continue
+    let line: string
+    if (!headerSeen) {
+      headerSeen = true
+      const echo = sameEntryPath(trimmed, path)
+      if (!echo.matched) return { aces: [], error: 'ACL output does not start with the requested path' }
+      if (echo.rest.length === 0) continue
+      line = echo.rest
     } else {
-      line = line.trim()
+      if (isAclFooter(trimmed)) continue
+      line = trimmed
     }
-    if (!line.includes('(')) continue
     const match = /^(.*?):((?:\([^()]*\))+)$/u.exec(line)
     if (match === null) return { aces: [], error: 'unparsable ACL entry: ' + line }
     const principal = match[1]!.trim()
