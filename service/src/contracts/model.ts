@@ -399,6 +399,8 @@ export const checkPlanSchema = z.strictObject({
   digest: contentHashSchema,
   checks: z.array(checkDefinitionSchema).min(1),
   createdAt: timestampSchema,
+  /** Set in the same transaction as a rerun of another equally bound current plan. */
+  supersededAt: timestampSchema.nullable().optional(),
 })
 export type CheckPlan = z.infer<typeof checkPlanSchema>
 

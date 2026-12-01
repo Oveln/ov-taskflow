@@ -1,10 +1,10 @@
 import test from 'node:test'
 import type { TestContext } from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { CheckRunner } from '../src/infrastructure/checks.ts'
-import type { CheckAction } from '../src/infrastructure/checks.ts'
+import type { CheckAction, CheckOutcome } from '../src/infrastructure/checks.ts'
 import { createApplication } from '../src/application/service.ts'
 import { digest } from '../src/domain/review.ts'
 import { currentStamp, factsFromSnapshot, deriveWorkflow } from '../src/domain/workflow.ts'
@@ -12,7 +12,8 @@ import { git } from '../src/infrastructure/git/runner.ts'
 import { applicationFixture, scenario, unwrap } from './helpers.ts'
 import { OperationJournal } from '../src/engine/operations.ts'
 
-async function fixture(t: TestContext, code: string | ((root: string) => string) = "process.stdout.write(require('node:fs').readFileSync('payload.txt','utf8'))", timeoutMs: number | null = null) {
+type CheckContext = { head: string; commonDir: string }
+async function fixture(t: TestContext, code: string | ((root: string, context: CheckContext) => string) = "process.stdout.write(require('node:fs').readFileSync('payload.txt','utf8'))", timeoutMs: number | null = null) {
   let runner: CheckRunner | undefined
   t.after(async () => { await runner?.dispose() })
   const f = await applicationFixture(t, { designRequired: false })
@@ -23,7 +24,7 @@ async function fixture(t: TestContext, code: string | ((root: string) => string)
   let action!: CheckAction
   await f.store.transact(snapshot.tip, draft => {
     const task = draft.localTasks['1']!, w = draft.workflows[task.taskKey]!
-    draft.config.workflow.checks = [{ id: 'node', source: 'local', argv: [process.execPath, '-e', typeof code === 'function' ? code(f.repo.root) : code] }]
+    draft.config.workflow.checks = [{ id: 'node', source: 'local', argv: [process.execPath, '-e', typeof code === 'function' ? code(f.repo.root, { head, commonDir: f.deps.repository.commonDir }) : code] }]
     w.stamp = { ...currentStamp(task, factsFromSnapshot(draft, task, w)), configRevision: draft.project.configRevision + 1, revisionId: 'delivery-1', head }
     w.deliveries['delivery-1'] = { revisionId: 'delivery-1', taskKey: task.taskKey, branch: 'delivery-branch', head, baseOid: task.target.baseOid, targetRef: task.target.targetRef, requirementVersions: { requirementsVersion: w.stamp.requirementsVersion, feedbackVersion: w.stamp.feedbackVersion, designHash: w.stamp.designHash }, fixes: [], submittedAt: f.now, stamp: w.stamp, policyDigest: digest(draft.config.workflow) }
     const reviewed = scenario({ policy: draft.config.workflow, task, stamp: w.stamp }).facts.workflow
@@ -207,3 +208,128 @@ test('concurrent_runners_keep_one_active_attempt_and_preserve_role_workspace', a
   assert.equal(readFileSync(join(role.cwd, 'user-only.txt'), 'utf8'), 'keep this role file')
   assert.ok(f.repo.git(['worktree', 'list', '--porcelain']).includes(role.cwd.replaceAll('\\', '/')))
 })
+
+function replacedWorktreeCode(root: string): string {
+  // Leave the checkout first (an external replacement cannot delete a running process's cwd on
+  // Windows), signal readiness, and wait for the test's explicit release.
+  return "const fs=require('node:fs'),os=require('node:os');" +
+    "process.chdir(os.tmpdir());" +
+    "fs.writeFileSync(" + JSON.stringify(join(root, 'checkout-vacated')) + ",'');" +
+    "const timer=setInterval(()=>{if(fs.existsSync(" + JSON.stringify(join(root, 'release-checkout')) + ")){clearInterval(timer);process.exit(0)}},20);"
+}
+const takeoverOwnerCode = "const fs=require('node:fs'),path=require('node:path');fs.writeFileSync(path.join(path.dirname(process.cwd()),'owner'),'replayed-nonce');"
+const removeOwnerCode = "const fs=require('node:fs'),path=require('node:path');fs.unlinkSync(path.join(path.dirname(process.cwd()),'owner'));"
+
+test('older_current_plan_rerun_revokes_the_newer_green', async t => {
+  const f = await fixture(t, 'process.exit(4)')
+  const before = await f.store.read()
+  await f.store.transact(before.tip, draft => {
+    const task = draft.localTasks['1']!, w = draft.workflows[task.taskKey]!, base = w.checkPlans.plan!
+    w.checkPlans['plan-new'] = { ...structuredClone(base), planId: 'plan-new', createdAt: new Date(Date.parse(f.now) + 1000).toISOString() }
+    w.checkAttempts['old-green'] = { attemptId: 'old-green', taskKey: w.taskKey, planId: 'plan-new', revisionId: 'delivery-1', checkId: 'node', head: f.head, stamp: { ...w.stamp }, state: 'passed', exitCode: 0, outputDigest: digest('old-green'), startedAt: '2026-11-29T00:00:00Z', completedAt: '2026-11-29T00:01:00Z' }
+    // An unstarted intent for the plan that is about to be superseded must be terminalized, not
+    // executed and reported as an uncertain interruption.
+    draft.operations['planned-new'] = { operationId: 'planned-new', requestDigest: digest('planned-new'), taskId: 1, taskKey: task.taskKey, action: { actionId: 'planned-new-check', kind: 'run_checks', stamp: { ...w.stamp }, payload: { taskId: 1, planId: 'plan-new', checkId: 'node' } }, stamp: { ...w.stamp }, target: { kind: 'task', nativeRef: task.backendRef, branchRef: null }, state: 'planned', attempts: 0, receipt: null, owner: f.lead.principalId, createdAt: f.now, updatedAt: f.now }
+    delete draft.operations.check
+  })
+  const seeded = await f.store.read(), seededTask = seeded.localTasks['1']!
+  assert.equal(deriveWorkflow(seededTask, factsFromSnapshot(seeded, seededTask, seeded.workflows[seededTask.taskKey]!), seeded.config.workflow).compliance, 'met')
+  let during: { state?: string; exitCode?: number | null; compliance?: string; phase?: string; superseded?: string | null } = {}
+  const runner = new CheckRunner({ ...f.deps, git: async (cwd, argv, options) => {
+    if (argv.includes('add') && argv.includes('worktree')) {
+      const s = await f.store.read(), task = s.localTasks['1']!, w = s.workflows[task.taskKey]!
+      const projection = deriveWorkflow(task, factsFromSnapshot(s, task, w), s.config.workflow)
+      const attempt = Object.values(w.checkAttempts).filter(value => value.planId === 'plan' && value.checkId === 'node').at(-1)
+      during = { state: attempt?.state, exitCode: attempt?.exitCode, compliance: projection.compliance, phase: projection.phase, superseded: w.checkPlans['plan-new']?.supersededAt }
+    }
+    return git(cwd, argv, options)
+  } })
+  t.after(() => runner.dispose())
+  const app = createApplication({ ...f.deps, workspace: f.workspace, executor: runner, backends: { get: () => { throw new Error('unused') } } })
+  const envelope = { schemaVersion: 1 as const, requestId: 'older-plan-rerun', expectedVersion: f.action.stamp, command: { kind: 'check.run' as const, taskId: 1, revisionId: 'delivery-1', planId: 'plan', checkId: 'node', attemptId: null } }
+  const accepted = unwrap<{ operationIds: string[] }>(await app.execute(envelope, f.lead))
+  assert.equal(during.state, 'pending')
+  assert.equal(during.exitCode, null)
+  assert.equal(during.compliance, 'unmet')
+  assert.equal(during.phase, 'checks')
+  assert.ok(during.superseded, 'the newer current plan is superseded in the same transaction as the rerun intent')
+  const final = await f.store.read(), finalTask = final.localTasks['1']!
+  assert.equal(deriveWorkflow(finalTask, factsFromSnapshot(final, finalTask, final.workflows[finalTask.taskKey]!), final.config.workflow).compliance, 'unmet')
+  const attempts = Object.values((await f.workflow()).checkAttempts).filter(value => value.planId === 'plan')
+  assert.equal(attempts.at(-1)!.state, 'failed')
+  assert.equal(attempts.at(-1)!.exitCode, 4)
+  const operations = (await f.store.read()).operations
+  assert.equal(operations[accepted.operationIds[0]!]!.state, 'failed')
+  assert.equal(operations['planned-new']!.state, 'failed')
+  assert.equal(operations['planned-new']!.receipt?.status, 'failed')
+  assert.match(String(operations['planned-new']!.history?.at(-1)?.outcome.evidence.detail), /superseded before execution/)
+})
+
+test('post_pending_preparation_failure_is_127_not_uncertain', async t => {
+  const f = await fixture(t), seed = await f.store.read()
+  await f.store.transact(seed.tip, draft => { delete draft.operations.check })
+  const checksRoot = join(f.deps.repository.commonDir, 'ov-taskflow', 'checks')
+  mkdirSync(dirname(checksRoot), { recursive: true })
+  writeFileSync(checksRoot, 'a file where the owned area root belongs')
+  t.after(() => rmSync(checksRoot, { force: true }))
+  const app = createApplication({ ...f.deps, workspace: f.workspace, executor: f.runner, backends: { get: () => { throw new Error('unused') } } })
+  const envelope = { schemaVersion: 1 as const, requestId: 'preparation-io-failure', expectedVersion: f.action.stamp, command: { kind: 'check.run' as const, taskId: 1, revisionId: 'delivery-1', planId: 'plan', checkId: 'node', attemptId: null } }
+  const accepted = unwrap<{ operationIds: string[] }>(await app.execute(envelope, f.lead))
+  const operation = (await f.store.read()).operations[accepted.operationIds[0]!]!
+  const attempts = Object.values((await f.workflow()).checkAttempts)
+  assert.equal(attempts.length, 1)
+  assert.equal(attempts[0]!.state, 'error')
+  assert.equal(attempts[0]!.exitCode, 127)
+  assert.ok(attempts[0]!.completedAt)
+  assert.equal(operation.state, 'failed')
+  assert.equal(operation.receipt?.status, 'failed')
+})
+
+test('existing_tombstone_from_another_operation_stays_unknown', async t => {
+  const f = await fixture(t)
+  const checksRoot = join(f.deps.repository.commonDir, 'ov-taskflow', 'checks')
+  mkdirSync(checksRoot, { recursive: true })
+  writeFileSync(join(checksRoot, digest(f.action.actionId) + '.json'), JSON.stringify({ action: f.action, operationId: 'other-operation', hostInstance: 'foreign-host' }))
+  const result = await f.runner.runCheck(f.action)
+  assert.equal(result.state, 'unknown')
+  assert.equal(result.exitCode, null)
+  const attempt = Object.values((await f.workflow()).checkAttempts).at(-1)!
+  assert.equal(attempt.state, 'pending')
+  assert.equal(attempt.exitCode, null)
+})
+
+for (const mode of ['replaced_worktree', 'changed_owner', 'missing_owner'] as const) {
+  test('cleanup_preserves_area_when_ownership_drifted_' + mode, async t => {
+    const f = await fixture(t, mode === 'replaced_worktree' ? replacedWorktreeCode : mode === 'changed_owner' ? takeoverOwnerCode : removeOwnerCode)
+    const checksRoot = join(f.deps.repository.commonDir, 'ov-taskflow', 'checks')
+    let run: Promise<CheckOutcome>
+    if (mode === 'replaced_worktree') {
+      run = f.runner.runCheck(f.action)
+      const vacated = join(f.repo.root, 'checkout-vacated')
+      for (let i = 0; i < 1000 && !existsSync(vacated); i++) await new Promise(resolve => setTimeout(resolve, 10))
+      assert.ok(existsSync(vacated), 'the check process vacated the checkout before it is replaced')
+      const areaName = readdirSync(checksRoot).find(name => name.startsWith('attempt-'))!
+      const checkout = join(checksRoot, areaName, 'checkout')
+      // A different registration of the same repository now occupies the same path.
+      f.repo.git(['worktree', 'remove', '--force', checkout])
+      f.repo.git(['worktree', 'add', '--detach', checkout, f.head])
+      writeFileSync(join(checkout, 'user-file.txt'), 'replacement user content')
+      writeFileSync(join(f.repo.root, 'release-checkout'), 'continue')
+    } else {
+      run = f.runner.runCheck(f.action)
+    }
+    const result = await run
+    assert.equal(result.state, 'unknown')
+    assert.equal(result.exitCode, null)
+    const areaName = readdirSync(checksRoot).find(name => name.startsWith('attempt-'))
+    assert.ok(areaName, 'area is preserved for explicit recovery')
+    const area = join(checksRoot, areaName!)
+    if (mode === 'replaced_worktree') {
+      assert.equal(readFileSync(join(area, 'checkout', 'user-file.txt'), 'utf8'), 'replacement user content')
+      assert.ok(f.repo.git(['worktree', 'list', '--porcelain']).includes(join(area, 'checkout').replaceAll('\\', '/')))
+    }
+    if (mode === 'changed_owner') assert.equal(readFileSync(join(area, 'owner'), 'utf8'), 'replayed-nonce')
+    if (mode === 'missing_owner') assert.equal(existsSync(join(area, 'owner')), false)
+  })
+}
+

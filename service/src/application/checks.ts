@@ -24,6 +24,14 @@ export function planCheckCommand(snapshot: ProjectSnapshot, envelope: CommandEnv
     workflow.checkPlans[plan.planId] = plan
   }
   if (!plan.stamp || !sameStamp(plan.stamp, stamp) || plan.revisionId !== stamp.revisionId || plan.digest !== digest(policy.checks) || plan.policyDigest !== digest(policy)) reject('stale_version', 'check plan inputs moved')
+  if (plan.supersededAt != null) reject('stale_version', 'check plan was superseded by a newer rerun')
+  // A rerun must revoke the green of every other equally bound current plan in this same
+  // transaction: A3 derives exactly one current plan, so a newer passed plan could otherwise keep
+  // the gate met while this rerun is pending or after it fails.
+  for (const other of Object.values(workflow.checkPlans)) {
+    if (other.planId === plan.planId || other.supersededAt != null || other.revisionId !== stamp.revisionId || !other.stamp || !sameStamp(other.stamp, stamp) || other.policyDigest !== digest(policy) || other.digest !== digest(policy.checks)) continue
+    other.supersededAt = now
+  }
   const selected = plan.checks.filter(c => command.checkId === null || c.id === command.checkId)
   if (!selected.length) reject('not_found', 'check not found in frozen plan')
   if (selected.some(c => c.source !== 'local')) reject('capability_missing', 'remote checks need a native backend adapter')
@@ -38,7 +46,7 @@ export function missingCheck(snapshot: ProjectSnapshot, taskId: number): { planI
   const stamp = currentStamp(task, factsFromSnapshot(snapshot, task, w)), policy = snapshot.config.workflow
   if (!stamp.revisionId || !stamp.head) return null
   const planId = 'checks-' + digest({ taskKey: task.taskKey, stamp, policy }).slice(0, 40)
-  const plans = Object.values(w.checkPlans).filter(p => p.stamp && sameStamp(p.stamp, stamp) && p.policyDigest === digest(policy) && p.digest === digest(policy.checks))
+  const plans = Object.values(w.checkPlans).filter(p => p.supersededAt == null && p.stamp && sameStamp(p.stamp, stamp) && p.policyDigest === digest(policy) && p.digest === digest(policy.checks))
   const plan: CheckPlan | undefined = plans.sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt)).at(-1)
   for (const check of policy.checks) {
     if (check.source !== 'local') continue

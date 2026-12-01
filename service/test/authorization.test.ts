@@ -1,7 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, closeSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { CapabilityStore } from '../src/server/auth.ts'
@@ -121,27 +123,64 @@ test('handover_invalidates_the_previous_owner_capability', async (t) => {
   assert.equal((await f.store.verify(next.secret)).assignmentId, 'new-owner-assignment')
 })
 
+/** File-backed icacls invocation: this host denies named-pipe child capture. */
+function icacls(argv: string[]): { status: number | null; stdout: string } {
+  const directory = mkdtempSync(join(process.cwd(), '.b3-icacls-'))
+  try {
+    const out = join(directory, 'out')
+    writeFileSync(out, '')
+    const fd = openSync(out, 'w')
+    try {
+      const result = spawnSync('icacls', argv, { stdio: ['ignore', fd, fd], windowsHide: true, timeout: 15_000 })
+      return { status: result.status, stdout: readFileSync(out, 'utf8') }
+    } finally {
+      closeSync(fd)
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+}
+
+/**
+ * A genuinely untrusted existing directory, built with real platform primitives.
+ *
+ * POSIX: a real directory with group/world write. The POSIX evaluator only reads the mode, so this
+ * directory stays non-private regardless of trustedRoot and is never asserted private afterwards.
+ * Windows: a real writable directory explicitly widened with a broad principal via icacls. Hosts
+ * whose token cannot change DACLs (low-integrity sandboxes) must already present a verified real
+ * ACL difference for the directory versus the trusted root; otherwise this fails loudly instead of
+ * skipping or relying on an unchecked inherited sandbox SID.
+ */
+function untrustedCapabilityDirectory(t: TestContext): string {
+  if (process.platform !== 'win32') {
+    const directory = mkdtempSync(join(process.cwd(), '.b3-untrusted-capability-'))
+    t.after(() => rmSync(directory, { recursive: true, force: true }))
+    chmodSync(directory, 0o777)
+    const assessment = assessDirectoryPermissions(directory)
+    assert.equal(assessment.private, false, 'fixture must be a real untrusted directory: ' + assessment.detail)
+    assert.match(assessment.detail, /group\/world permissions/i)
+    const withTrustedRoot = assessDirectoryPermissions(directory, { trustedRoot: process.cwd() })
+    assert.equal(withTrustedRoot.private, false, 'POSIX does not become private by swapping trustedRoot')
+    return directory
+  }
+  const directory = mkdtempSync(join(tmpdir(), 'taskflow-unsafe-capability-'))
+  t.after(() => rmSync(directory, { recursive: true, force: true }))
+  const grant = icacls([directory, '/grant', '*S-1-1-0:(OI)(CI)(W)'])
+  const assessment = assessDirectoryPermissions(directory, { trustedRoot: process.cwd() })
+  assert.equal(assessment.private, false, (grant.status === 0
+    ? 'an explicitly granted broad write principal must make the fixture untrusted: '
+    : 'the host denied the explicit DACL grant and presents no real ACL difference; it cannot construct a genuinely untrusted directory: ') + assessment.detail)
+  assert.match(assessment.detail, /can write the credential store but cannot write the trusted project root/i)
+  return directory
+}
+
 test('capability_store_rejects_an_existing_untrusted_directory', async (t) => {
   // A directory another local principal can write is part of the authentication trust boundary:
   // it must be refused before issuance or verification, even if a valid-looking record exists.
-  // Both sides are constructed explicitly instead of inheriting the precondition from the host
-  // TEMP location: the fixture is a real writable directory under the repository, while the
-  // trusted root is the platform system root, whose write principals are strictly narrower (the
-  // current user and the sandbox capability that writes this workspace cannot write it). On
-  // POSIX the fixture is widened with 0777 and the platform check does not consult the root.
-  const trustedRoot = process.platform === 'win32' ? (process.env.SystemRoot ?? 'C:\\Windows') : '/'
-  const directory = mkdtempSync(join(process.cwd(), '.b3-untrusted-capability-'))
-  t.after(() => rmSync(directory, { recursive: true, force: true }))
-  if (process.platform !== 'win32') chmodSync(directory, 0o777)
-  // Prove the fixture is genuinely untrusted for the boundary reason, never a parse failure, so
-  // this test cannot pass because of a fail-closed parser error or a broad trusted root.
-  const fixtureAssessment = assessDirectoryPermissions(directory, { trustedRoot })
-  assert.equal(fixtureAssessment.private, false, 'fixture must be a real untrusted directory: ' + fixtureAssessment.detail)
-  assert.match(fixtureAssessment.detail, process.platform === 'win32' ? /can write the credential store but cannot write the trusted project root/i : /group\/world permissions/i)
-  // Positive counterpart on the same real directory: relative to the repository root used by the
-  // deployment (and by the other capability tests) it is private, so the deployment premise holds.
-  const repositoryAssessment = assessDirectoryPermissions(directory, { trustedRoot: process.cwd() })
-  assert.equal(repositoryAssessment.private, true, 'the same fixture must be private relative to the repository root: ' + repositoryAssessment.detail)
+  // The fixture is built per platform with real primitives and verified with the real evaluator;
+  // the store must then refuse that exact directory (the standalone check is only a precondition).
+  const trustedRoot = process.cwd()
+  const directory = untrustedCapabilityDirectory(t)
   const crafted = 'crafted-secret-' + 'k'.repeat(40)
   writeFileSync(join(directory, createHash('sha256').update(crafted).digest('hex') + '.json'), JSON.stringify({
     schemaVersion: 1,
@@ -155,7 +194,9 @@ test('capability_store_rejects_an_existing_untrusted_directory', async (t) => {
   }), { mode: 0o600 })
   let id = 0
   const store = new CapabilityStore({ directory, trustedRoot, clock: { now: () => NOW }, ids: { next: (prefix: string) => prefix + '-' + ++id }, secrets: { nextSecret: () => 'fresh-secret-' + 'm'.repeat(40) } })
-  await assert.rejects(() => store.issue(scope()), /capability directory|permission|private|trust|authorization_required/i)
+  // Restore the specific boundary diagnostic: the code alone (or a bare authorization_required)
+  // would not prove the refusal came from the credential-directory trust boundary.
+  await assert.rejects(() => store.issue(scope()), (error: unknown) => error instanceof Error && 'code' in error && error.code === 'authorization_required' && /capability directory/i.test(error.message) && /not private/i.test(error.message))
   await assert.rejects(() => store.verify(crafted), /capability directory|permission|private|trust|authorization_required/i)
 })
 

@@ -45,6 +45,14 @@ function outcomeIdentity(outcome: ExternalOutcome): string {
 }
 export function requestDigest(envelope: CommandEnvelope, actor: ActorContext): string { return digest({ envelope, actor }) }
 const unstarted = (op: Operation): boolean => op.state === 'planned' && op.attempts === 0
+/** A planned check intent whose frozen plan was explicitly superseded has no effect to run. */
+function supersededCheckPlan(draft: ProjectSnapshot, op: Operation): boolean {
+  if (op.action?.kind !== 'run_checks') return false
+  const payload = jsonObject(op.action.payload), planId = payload && typeof payload.planId === 'string' ? payload.planId : undefined
+  const task = operationTask(draft, op), workflow = task && own(draft.workflows, task.taskKey)
+  const plan = planId && workflow ? own(workflow.checkPlans, planId) : undefined
+  return plan?.supersededAt != null
+}
 function noEffectReceipt(now: string, detail: string): ExternalOutcome { return { status: 'failed', evidence: { source: 'operator', detail, evidenceLevel: 'operator-attested', observedAt: now } } }
 function terminalizeUnstarted(op: Operation, receipt: ExternalOutcome, stale: boolean, now: string): void {
   op.state = 'failed'; op.receipt = receipt; op.lease = null; op.updatedAt = now
@@ -53,7 +61,9 @@ function terminalizeUnstarted(op: Operation, receipt: ExternalOutcome, stale: bo
 /** Safe only for an intent that has never been claimed; never releases an uncertain effect. */
 export function supersedeStalePlanned(draft: ProjectSnapshot, taskId: number, clock: Clock): void {
   for (const op of Object.values(draft.operations)) {
-    if (!unstarted(op) || operationTask(draft, op)?.taskId !== taskId || operationStampIsCurrent(draft, op)) continue
+    if (!unstarted(op) || operationTask(draft, op)?.taskId !== taskId) continue
+    // A stale stamp or an explicitly superseded plan both mean the unstarted intent must not run.
+    if (operationStampIsCurrent(draft, op) && !supersededCheckPlan(draft, op)) continue
     const now = clock.now()
     terminalizeUnstarted(op, noEffectReceipt(now, 'superseded before execution; no effect attempted'), true, now)
   }

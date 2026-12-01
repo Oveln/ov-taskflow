@@ -81,7 +81,9 @@ export class ProcessManager {
     let child: ChildProcess
     try {
       // No pipes, shell expansion, caller-selected process group, or PID-only termination.
-      child = spawn(windows ? 'powershell.exe' : process.execPath, windows ? ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script, join(directory, 'config.json')] : [script, join(directory, 'config.json')], { cwd, shell: false, detached: !windows, windowsHide: true, stdio: ['ignore', fd, fd], env: Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(GIT_|DSH_|TASKFLOW_|OV_TASKFLOW_)/i.test(key))) })
+      // The supervisor must not pin the checkout as its own cwd: an external cleanup/replacement
+      // of a finished worktree would then be impossible (Windows EBUSY even after the check exits).
+      child = spawn(windows ? 'powershell.exe' : process.execPath, windows ? ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script, join(directory, 'config.json')] : [script, join(directory, 'config.json')], { cwd: directory, shell: false, detached: !windows, windowsHide: true, stdio: ['ignore', fd, fd], env: Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(GIT_|DSH_|TASKFLOW_|OV_TASKFLOW_)/i.test(key))) })
     } finally { closeSync(fd) }
     let closed = false, spawnError: Error | undefined
     const closing = new Promise<void>(done => { child.once('error', error => { spawnError = error }); child.once('close', () => { closed = true; done() }) })

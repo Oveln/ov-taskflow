@@ -50,7 +50,7 @@ function approved(workflow: WorkflowState, kind: DecisionRequest['kind'], stamp:
 }
 function checksSatisfied(workflow: WorkflowState, stamp: VersionStamp, policy: WorkflowPolicy): boolean {
   return policy.checks.every(check => {
-    const plans = Object.values(workflow.checkPlans).filter(plan => plan.revisionId === stamp.revisionId && stampMatches(plan.stamp, stamp) && plan.policyDigest === digest(policy) && plan.digest === digest(policy.checks) && plan.checks.some(definition => definition.id === check.id && definition.required && definition.source === check.source && digest(definition.argv) === digest(check.argv)))
+    const plans = Object.values(workflow.checkPlans).filter(plan => plan.supersededAt == null && plan.revisionId === stamp.revisionId && stampMatches(plan.stamp, stamp) && plan.policyDigest === digest(policy) && plan.digest === digest(policy.checks) && plan.checks.some(definition => definition.id === check.id && definition.required && definition.source === check.source && digest(definition.argv) === digest(check.argv)))
     const plan = plans.sort((a, b) => compareTime(a.createdAt, b.createdAt)).at(-1)
     if (!plan) return false
     const attempts = Object.values(workflow.checkAttempts).filter(attempt => attempt.planId === plan.planId && attempt.checkId === check.id && attempt.revisionId === stamp.revisionId && attempt.head === stamp.head && stampMatches(attempt.stamp, stamp))

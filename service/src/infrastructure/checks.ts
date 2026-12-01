@@ -25,6 +25,11 @@ export interface CheckDeps { repository: RepositoryIdentity; store: GitProjectSt
 function object(value: unknown): Record<string, unknown> | undefined { return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined }
 function samePath(a: string, b: string): boolean { return process.platform === 'win32' ? resolve(a).toLowerCase() === resolve(b).toLowerCase() : resolve(a) === resolve(b) }
 function within(root: string, path: string): boolean { const part = relative(root, path); return part !== '' && !part.startsWith('..') && !isAbsolute(part) }
+export interface FileIdentity { dev: bigint; ino: bigint }
+async function entryIdentity(path: string): Promise<FileIdentity> { const stats = await lstat(path, { bigint: true }); return { dev: stats.dev, ino: stats.ino } }
+function sameIdentity(a: FileIdentity | undefined, b: FileIdentity | undefined): boolean { return !!a && !!b && a.dev === b.dev && a.ino === b.ino }
+/** Thrown only when ownership of the check area cannot be proved; every other preparation error is a definite non-pass. */
+class CheckAreaUnowned extends Error {}
 
 /** Pending attempts are metadata facts, execution evidence is produced only by owned processes.
  * Unknown effects cannot be resent by reopening the service or by replaying JSON from a caller. */
@@ -71,7 +76,7 @@ export class CheckRunner implements OperationExecutor {
     const current = currentStamp(task, factsFromSnapshot(snapshot, task, w))
     if (!sameStamp(action.stamp, current)) reject('stale_version', 'check inputs moved')
     const plan = own(w.checkPlans, action.payload.planId), delivery = own(w.deliveries, action.stamp.revisionId)
-    if (!plan || !plan.stamp || !sameStamp(plan.stamp, current) || plan.revisionId !== current.revisionId || plan.taskKey !== task.taskKey || plan.policyDigest !== digest(snapshot.config.workflow) || plan.digest !== digest(snapshot.config.workflow.checks) || !delivery || delivery.head !== current.head || !delivery.stamp || !sameStamp(delivery.stamp, current)) reject('stale_version', 'check plan or delivered head is no longer current')
+    if (!plan || plan.supersededAt != null || !plan.stamp || !sameStamp(plan.stamp, current) || plan.revisionId !== current.revisionId || plan.taskKey !== task.taskKey || plan.policyDigest !== digest(snapshot.config.workflow) || plan.digest !== digest(snapshot.config.workflow.checks) || !delivery || delivery.head !== current.head || !delivery.stamp || !sameStamp(delivery.stamp, current)) reject('stale_version', 'check plan or delivered head is no longer current')
     const definitions = plan.checks.filter(check => action.payload.checkId === null || check.id === action.payload.checkId)
     if (!definitions.length || definitions.some(check => check.source !== 'local' || !snapshot.config.workflow.checks.some(policy => policy.id === check.id && policy.source === check.source && digest(policy.argv) === digest(check.argv)))) reject('capability_missing', 'check is not a configured local executable')
     const op = Object.values(snapshot.operations).find(op => op.action?.actionId === action.actionId && digest(op.action) === digest(action) && op.taskId === task.taskId && op.taskKey === task.taskKey)
@@ -91,6 +96,44 @@ export class CheckRunner implements OperationExecutor {
         await new Promise<void>(done => setTimeout(done, 50))
       }
     }
+  }
+  /** Acquire the nonce tombstone before checkout. Unknown only when the area is not provably ours. */
+  private async prepareRunArea(action: CheckAction, operationId: string): Promise<void> {
+    await mkdir(this.root, { recursive: true, mode: 0o700 })
+    if (!samePath(await realpath(this.root), this.root) || !within(await realpath(this.deps.repository.commonDir), await realpath(this.root))) throw new CheckAreaUnowned('check area is redirected')
+    const record = join(this.root, digest(action.actionId) + '.json')
+    let handle
+    try { handle = await open(record, 'wx', 0o600) } catch (error) {
+      if (error instanceof Error && 'code' in error && error.code === 'EEXIST') throw new CheckAreaUnowned('check tombstone already exists for another operation')
+      throw error
+    }
+    let identity: FileIdentity | undefined, failure: unknown
+    try {
+      const stats = await handle.stat({ bigint: true })
+      identity = { dev: stats.dev, ino: stats.ino }
+      await handle.writeFile(JSON.stringify({ action, operationId, hostInstance: this.processes.hostInstance }))
+    } catch (error) { failure = error }
+    try { await handle.close() } catch (error) { if (failure === undefined) failure = error }
+    if (failure !== undefined) {
+      // Close first, then remove only the exact file this handle created; an unprovable path is preserved.
+      try { if (identity && sameIdentity(identity, await entryIdentity(record))) await rm(record, { force: true }) } catch { /* preserve */ }
+      throw failure
+    }
+  }
+  /** Complete the same pending attempts as error/127 after an effect-free preparation failure. */
+  private async completeAreaFailure(action: CheckAction, attempts: CheckAttempt[], operationId: string): Promise<CheckOutcome> {
+    const output = 'check preparation failed'
+    await this.transaction(draft => {
+      for (const attempt of attempts) {
+        const w = draft.workflows[attempt.taskKey], saved = w && own(w.checkAttempts, attempt.attemptId)
+        if (!saved || saved.operationId !== operationId || saved.state !== 'pending') continue
+        saved.state = 'error'
+        saved.exitCode = 127
+        saved.outputDigest = digest(output)
+        saved.completedAt = this.deps.clock.now()
+      }
+    })
+    return { state: 'error', exitCode: 127, output, head: action.stamp.head ?? '', stale: false }
   }
   private async perform(action: CheckAction, signal?: AbortSignal): Promise<CheckOutcome> {
     const key = digest(action)
@@ -114,13 +157,14 @@ export class CheckRunner implements OperationExecutor {
         })
       })
       if (!attempts) return this.unknown(action)
-      // Local tombstone is acquired before checkout and retained after completion/restart.
-      await mkdir(this.root, { recursive: true, mode: 0o700 })
-      if (!samePath(await realpath(this.root), this.root) || !within(await realpath(this.deps.repository.commonDir), await realpath(this.root))) return this.unknown(action)
-      const record = join(this.root, digest(action.actionId) + '.json')
-      let handle
-      try { handle = await open(record, 'wx', 0o600) } catch { return this.unknown(action) }
-      try { await handle.writeFile(JSON.stringify({ action, operationId: selected.op.operationId, hostInstance: this.processes.hostInstance })) } finally { await handle.close() }
+      try { await this.prepareRunArea(action, selected.op.operationId) }
+      catch (error) {
+        // Ownership that cannot be proved (redirected root, a tombstone of another operation) stays
+        // unknown. A provably effect-free preparation failure is a definite non-pass of this same
+        // attempt, never a permanent uncertain interruption.
+        if (error instanceof CheckAreaUnowned) return this.unknown(action)
+        return await this.completeAreaFailure(action, attempts, selected.op.operationId)
+      }
       const outcomes: CheckOutcome[] = []
       for (const attempt of attempts) {
         const definition = selected.definitions.find(d => d.id === attempt.checkId)!
@@ -145,18 +189,24 @@ export class CheckRunner implements OperationExecutor {
     } finally { this.executing.delete(key) }
   }
   private async executeAttempt(action: CheckAction, definition: CheckDefinition, signal?: AbortSignal): Promise<CheckOutcome> {
-    let temporary: string | undefined, cwd: string | undefined, registered = false, cleanup = true
+    let temporary: string | undefined, cwd: string | undefined, registered = false, cleanup = true, ownershipProven = true
+    let ownerNonce: string | undefined, ownerWritten = false, areaIdentity: FileIdentity | undefined, checkoutIdentity: FileIdentity | undefined, adminGitDir: string | undefined
     let outcome: CheckOutcome = { state: 'error', exitCode: 127, output: 'check preparation failed', head: action.stamp.head!, stale: false }
     try {
       if (signal?.aborted) return { ...outcome, state: 'failed', exitCode: 130, output: '' }
-      temporary = await mkdtemp(join(this.root, 'attempt-')); cwd = join(temporary, 'checkout')
-      const owner = this.deps.ids.next('check-area')
-      await writeFile(join(temporary, 'owner'), owner, { mode: 0o600 })
+      temporary = await mkdtemp(join(this.root, 'attempt-'))
+      areaIdentity = await entryIdentity(temporary)
+      cwd = join(temporary, 'checkout')
+      ownerNonce = this.deps.ids.next('check-area')
+      await writeFile(join(temporary, 'owner'), ownerNonce, { mode: 0o600 })
+      ownerWritten = true
       const invoke = this.deps.git ?? git
       await invoke(this.deps.repository.worktree, ['-c', 'core.autocrlf=false', '-c', 'core.hooksPath=' + temporary, 'worktree', 'add', '--detach', cwd, action.stamp.head!])
       registered = true
       const identity = await locateRepository(cwd)
-      if (!samePath(identity.commonDir, this.deps.repository.commonDir) || !samePath(identity.worktree, cwd) || await git(cwd, ['rev-parse', '--verify', 'HEAD^{commit}']) !== action.stamp.head || (await git(cwd, ['status', '--porcelain'])).length || (await readFile(join(temporary, 'owner'), 'utf8')) !== owner) throw new Error('check_area_ownership_moved')
+      adminGitDir = identity.gitDir
+      checkoutIdentity = await entryIdentity(cwd)
+      if (!samePath(identity.commonDir, this.deps.repository.commonDir) || !samePath(identity.worktree, cwd) || await git(cwd, ['rev-parse', '--verify', 'HEAD^{commit}']) !== action.stamp.head || (await git(cwd, ['status', '--porcelain'])).length || (await readFile(join(temporary, 'owner'), 'utf8')) !== ownerNonce) throw new Error('check_area_ownership_moved')
       this.validate(await this.deps.store.read(), action)
       if (signal?.aborted) return { ...outcome, state: 'failed', exitCode: 130, output: '' }
       const child = await this.processes.start(Object.freeze([...definition.argv]), cwd, { timeoutMs: definition.timeoutMs, signal })
@@ -168,20 +218,24 @@ export class CheckRunner implements OperationExecutor {
       outcome = { ...outcome, exitCode: cleanup ? signal?.aborted ? 130 : 127 : null, state: !cleanup ? 'unknown' : signal?.aborted ? 'failed' : 'error' }
     }
     finally {
-      if (cleanup && temporary && cwd) {
-        // Only this nonce-created area can be removed. Never prune other registrations, reset a
-        // role workspace, follow a replaced checkout path, or remove a user-supplied directory.
+      if (cleanup && temporary) {
+        // Re-prove exactly what was created before any deletion: the nonce, the directory identity
+        // recorded at creation, and the registered admin gitdir/worktree identity. Any drift,
+        // replacement or unreadable proof preserves everything and reports unknown; never force-remove.
         try {
-          if (!samePath(await realpath(temporary), temporary) || !within(this.root, temporary) || (await lstat(temporary)).isSymbolicLink()) throw new Error('check_cleanup_refused')
+          if (!within(this.root, temporary) || !areaIdentity || !samePath(await realpath(temporary), temporary) || (await lstat(temporary)).isSymbolicLink() || !sameIdentity(areaIdentity, await entryIdentity(temporary))) throw new Error('check_cleanup_refused')
+          if (ownerWritten && (await readFile(join(temporary, 'owner'), 'utf8')) !== ownerNonce) throw new Error('check_cleanup_refused')
           if (registered) {
+            if (!cwd || !checkoutIdentity || !adminGitDir) throw new Error('check_cleanup_refused')
             const identity = await locateRepository(cwd)
-            if (!samePath(identity.commonDir, this.deps.repository.commonDir) || !samePath(identity.worktree, cwd)) throw new Error('check_cleanup_refused')
+            if (!samePath(identity.commonDir, this.deps.repository.commonDir) || !samePath(identity.worktree, cwd) || !samePath(identity.gitDir, adminGitDir) || !sameIdentity(checkoutIdentity, await entryIdentity(cwd))) throw new Error('check_cleanup_refused')
             await git(this.deps.repository.worktree, ['worktree', 'remove', '--force', cwd])
           }
           await rm(temporary, { recursive: true, force: true })
-        } catch { /* Preserve an area whose ownership cannot be proved for explicit recovery. */ }
+        } catch { ownershipProven = false /* preserve an area whose ownership cannot be proved */ }
       }
     }
+    if (!ownershipProven) return { ...outcome, state: 'unknown', exitCode: null, stale: false }
     return outcome
   }
 }

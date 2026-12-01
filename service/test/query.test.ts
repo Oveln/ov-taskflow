@@ -109,7 +109,7 @@ test('expected_business_rejections_are_results_and_unsupported_commands_name_cap
   if (!stale.ok) assert.equal(stale.error.code, 'stale_version')
   const unknown = await f.app.execute({ ...command, command: { kind: 'set.status', taskId: 1, status: 'ready' } } as unknown as CommandEnvelope, actor)
   assert.equal(unknown.ok, false)
-  if (!unknown.ok) assert.equal(unknown.error.code, 'capability_missing')
+  if (!unknown.ok) { assert.equal(unknown.error.code, 'capability_missing'); assert.match(unknown.error.message, /set\.status/) }
   for (const result of [unsupported, denied, stale, unknown]) assert.ok(commandResultSchema.safeParse(result).success)
   assert.equal((await f.store.read()).tip, before.tip)
 })
