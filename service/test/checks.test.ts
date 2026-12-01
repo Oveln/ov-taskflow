@@ -1,0 +1,209 @@
+import test from 'node:test'
+import type { TestContext } from 'node:test'
+import assert from 'node:assert/strict'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { CheckRunner } from '../src/infrastructure/checks.ts'
+import type { CheckAction } from '../src/infrastructure/checks.ts'
+import { createApplication } from '../src/application/service.ts'
+import { digest } from '../src/domain/review.ts'
+import { currentStamp, factsFromSnapshot, deriveWorkflow } from '../src/domain/workflow.ts'
+import { git } from '../src/infrastructure/git/runner.ts'
+import { applicationFixture, scenario, unwrap } from './helpers.ts'
+import { OperationJournal } from '../src/engine/operations.ts'
+
+async function fixture(t: TestContext, code: string | ((root: string) => string) = "process.stdout.write(require('node:fs').readFileSync('payload.txt','utf8'))", timeoutMs: number | null = null) {
+  let runner: CheckRunner | undefined
+  t.after(async () => { await runner?.dispose() })
+  const f = await applicationFixture(t, { designRequired: false })
+  f.repo.git(['checkout', '-b', 'delivery-branch'])
+  f.repo.write('payload.txt', 'exact LF bytes\nsecond line\n')
+  const head = f.repo.commit('delivery bytes')
+  const snapshot = await f.store.read()
+  let action!: CheckAction
+  await f.store.transact(snapshot.tip, draft => {
+    const task = draft.localTasks['1']!, w = draft.workflows[task.taskKey]!
+    draft.config.workflow.checks = [{ id: 'node', source: 'local', argv: [process.execPath, '-e', typeof code === 'function' ? code(f.repo.root) : code] }]
+    w.stamp = { ...currentStamp(task, factsFromSnapshot(draft, task, w)), configRevision: draft.project.configRevision + 1, revisionId: 'delivery-1', head }
+    w.deliveries['delivery-1'] = { revisionId: 'delivery-1', taskKey: task.taskKey, branch: 'delivery-branch', head, baseOid: task.target.baseOid, targetRef: task.target.targetRef, requirementVersions: { requirementsVersion: w.stamp.requirementsVersion, feedbackVersion: w.stamp.feedbackVersion, designHash: w.stamp.designHash }, fixes: [], submittedAt: f.now, stamp: w.stamp, policyDigest: digest(draft.config.workflow) }
+    const reviewed = scenario({ policy: draft.config.workflow, task, stamp: w.stamp }).facts.workflow
+    w.assignments = reviewed.assignments; w.reviews = reviewed.reviews; w.deliveries['delivery-1']!.assignmentId = 'implement'
+    for (const review of Object.values(w.reviews)) review.revisionId = 'delivery-1'
+    w.checkPlans.plan = { planId: 'plan', taskKey: task.taskKey, revisionId: 'delivery-1', stamp: w.stamp, policyDigest: digest(draft.config.workflow), digest: digest(draft.config.workflow.checks), checks: [{ ...draft.config.workflow.checks[0]!, required: true, timeoutMs }], createdAt: f.now }
+    action = { actionId: 'run-node-1', kind: 'run_checks', stamp: { ...w.stamp }, payload: { taskId: 1, planId: 'plan', checkId: 'node' } }
+    draft.operations.check = { operationId: 'check', requestDigest: digest(action), taskId: 1, taskKey: task.taskKey, action, stamp: { ...w.stamp }, target: { kind: 'task', nativeRef: task.backendRef, branchRef: null }, state: 'in_flight', attempts: 1, receipt: null, owner: f.lead.principalId, createdAt: f.now, updatedAt: f.now, frozenRequest: { config: draft.config, task, feedback: w.feedback, checkPlan: w.checkPlans.plan! } }
+  })
+  runner = new CheckRunner(f.deps)
+  return { ...f, runner, action, head }
+}
+
+test('pending_replaces_old_green_before_checkout', async t => {
+  const f = await fixture(t), snapshot = await f.store.read()
+  await f.store.transact(snapshot.tip, draft => {
+    const w = draft.workflows[draft.localTasks['1']!.taskKey]!
+    w.checkAttempts.old = { attemptId: 'old', taskKey: w.taskKey, planId: 'plan', revisionId: 'delivery-1', checkId: 'node', head: f.head, stamp: f.action.stamp, state: 'passed', exitCode: 0, outputDigest: digest('old'), startedAt: '2026-11-29T00:00:00Z', completedAt: '2026-11-29T00:01:00Z' }
+  })
+  const before = await f.store.read(), beforeTask = before.localTasks['1']!
+  assert.equal(deriveWorkflow(beforeTask, factsFromSnapshot(before, beforeTask, before.workflows[beforeTask.taskKey]!), before.config.workflow).compliance, 'met')
+  let observed = false, pendingInvariantError: unknown
+  const runner = new CheckRunner({ ...f.deps, git: async (cwd, argv, options) => {
+    if (argv.includes('add') && argv.includes('worktree')) {
+      const w = await f.workflow(), attempt = Object.values(w.checkAttempts).at(-1)!
+      try {
+        assert.equal(attempt.state, 'pending'); assert.equal(attempt.exitCode, null)
+        assert.equal(attempt.completedAt, null)
+        const s = await f.store.read(), task = s.localTasks['1']!
+        assert.equal(deriveWorkflow(task, factsFromSnapshot(s, task, s.workflows[task.taskKey]!), s.config.workflow).phase, 'checks')
+      } catch (error) { pendingInvariantError = error }
+      observed = true
+      throw new Error('injected checkout failure')
+    }
+    return git(cwd, argv, options)
+  } })
+  t.after(() => runner.dispose())
+  const result = await runner.runCheck(f.action)
+  assert.equal(observed, true)
+  assert.equal(pendingInvariantError, undefined)
+  assert.equal(result.exitCode, 127)
+  assert.equal(result.state, 'error')
+  assert.equal(Object.values((await f.workflow()).checkAttempts).at(-1)!.exitCode, 127)
+})
+
+test('check_uses_exact_head_bytes_and_frozen_argv', async t => {
+  const f = await fixture(t)
+  f.repo.git(['config', 'core.autocrlf', 'true'])
+  f.repo.write('payload.txt', 'user uncommitted bytes')
+  const promise = f.runner.runCheck(f.action)
+  f.action.stamp.head = 'f'.repeat(40)
+  const result = await promise
+  assert.equal(result.exitCode, 0)
+  assert.equal(result.head, f.head)
+  assert.equal(result.output, 'exact LF bytes\nsecond line\n')
+  assert.equal(result.state, 'passed')
+  assert.equal(readFileSync(join(f.repo.root, 'payload.txt'), 'utf8'), 'user uncommitted bytes')
+  assert.equal(f.repo.git(['worktree', 'list', '--porcelain']).includes('checkout'), false)
+})
+
+test('late_exit_does_not_approve_new_revision', async t => {
+  const f = await fixture(t, root => "const fs=require('node:fs');setInterval(()=>{if(fs.existsSync(" + JSON.stringify(join(root, 'late-release')) + "))process.exit(0)},20)")
+  const run = f.runner.runCheck(f.action)
+  for (let i = 0; i < 1000 && !f.runner.processRefs().length; i++) await new Promise(resolve => setTimeout(resolve, 10))
+  assert.ok(f.runner.processRefs().length, 'the real child started before inputs moved')
+  const snapshot = await f.store.read()
+  await f.store.transact(snapshot.tip, draft => {
+    const w = draft.workflows[draft.localTasks['1']!.taskKey]!
+    w.stamp.revisionId = 'delivery-2'; w.stamp.head = 'e'.repeat(40)
+  })
+  writeFileSync(join(f.repo.root, 'late-release'), 'finish after stamp change')
+  const result = await run
+  assert.equal(result.stale, true)
+  assert.notEqual(result.state, 'passed')
+  assert.equal(Object.values((await f.workflow()).checkAttempts).some(a => a.state === 'passed'), false)
+})
+
+for (const mode of ['cancel', 'timeout'] as const) {
+  test('cancel_and_timeout_are_nonpass_' + mode, async t => {
+    const f = await fixture(t, 'setInterval(()=>{},1000)', mode === 'timeout' ? 50 : 10000)
+    const controller = new AbortController()
+    const run = f.runner.runCheck(f.action, controller.signal)
+    if (mode === 'cancel') controller.abort()
+    const result = await run
+    assert.equal(result.exitCode, mode === 'cancel' ? 130 : 124)
+    assert.notEqual(result.state, 'passed')
+    assert.equal(Object.values((await f.workflow()).checkAttempts).at(-1)!.exitCode, result.exitCode)
+  })
+}
+
+test('failed_start_is_127_and_same_attempt_is_not_resent', async t => {
+  const f = await fixture(t), s = await f.store.read()
+  await f.store.transact(s.tip, draft => {
+    const argv = ['no-such-taskflow-executable-777']
+    draft.config.workflow.checks[0]!.argv = argv
+    const w = draft.workflows[draft.localTasks['1']!.taskKey]!, plan = w.checkPlans.plan!
+    plan.checks[0]!.argv = argv; plan.digest = digest(draft.config.workflow.checks); plan.policyDigest = digest(draft.config.workflow)
+    w.stamp.configRevision = draft.project.configRevision + 1
+    f.action.stamp = { ...w.stamp }; plan.stamp = { ...w.stamp }; w.deliveries['delivery-1']!.stamp = { ...w.stamp }
+    draft.operations.check!.stamp = { ...w.stamp }; draft.operations.check!.action = structuredClone(f.action)
+    draft.operations.check!.frozenRequest = { config: draft.config, task: draft.localTasks['1']!, feedback: w.feedback, checkPlan: plan }
+  })
+  const result = await f.runner.runCheck(f.action)
+  assert.equal(result.exitCode, 127)
+  assert.equal(result.state, 'error')
+  assert.deepEqual(await f.runner.runCheck(f.action), result)
+  assert.equal(Object.keys((await f.workflow()).checkAttempts).length, 1)
+})
+
+test('inspection_of_planned_zero_attempts_never_claims_pass', async t => {
+  const f = await fixture(t), s = await f.store.read()
+  await f.store.transact(s.tip, draft => { draft.operations.check!.state = 'planned'; draft.operations.check!.attempts = 0 })
+  const op = (await f.store.read()).operations.check!
+  assert.equal((await f.runner.inspect(op)).status, 'uncertain')
+  assert.equal((await f.runner.execute(op)).status, 'uncertain')
+  assert.equal(Object.keys((await f.workflow()).checkAttempts).length, 0)
+  const journal = new OperationJournal({ ...f.deps, actor: f.lead })
+  await journal.reconcileOperation('check', f.runner)
+  const app = createApplication({ ...f.deps, backends: { get: () => { throw new Error('unused') } }, workspace: f.workspace, executor: f.runner })
+  await app.advance(1, f.lead)
+  assert.equal(Object.keys((await f.workflow()).checkAttempts).length, 0)
+  await journal.runOperation('check', f.runner)
+  assert.equal(Object.keys((await f.workflow()).checkAttempts).length, 0, 'a later claim cannot erase earlier unknown process evidence')
+})
+
+test('restarted_executor_leaves_owned_process_unknown_without_resend', async t => {
+  const f = await fixture(t, "require('node:fs').writeFileSync('started','yes');setInterval(()=>{},1000)")
+  const controller = new AbortController(), run = f.runner.runCheck(f.action, controller.signal)
+  let ref
+  for (let i = 0; i < 300 && !ref; i++) { ref = f.runner.processRefs()[0]; if (!ref) await new Promise(resolve => setTimeout(resolve, 20)) }
+  assert.ok(ref)
+  const restarted = new CheckRunner(f.deps)
+  t.after(() => restarted.dispose())
+  const op = (await f.store.read()).operations.check!
+  assert.equal((await restarted.inspect(op)).status, 'uncertain')
+  assert.equal((await restarted.execute(op)).status, 'uncertain')
+  assert.equal(Object.keys((await f.workflow()).checkAttempts).length, 1)
+  controller.abort(); assert.equal((await run).exitCode, 130)
+})
+
+test('application_check_run_and_advance_use_real_executor_and_reject_json_exit_code', async t => {
+  const f = await fixture(t), s = await f.store.read()
+  await f.store.transact(s.tip, draft => { delete draft.operations.check })
+  const app = createApplication({ ...f.deps, workspace: f.workspace, executor: f.runner, backends: { get: () => { throw new Error('unused') } } })
+  const envelope = { schemaVersion: 1 as const, requestId: 'application-check', expectedVersion: f.action.stamp, command: { kind: 'check.run' as const, taskId: 1, revisionId: 'delivery-1', planId: 'plan', checkId: 'node', attemptId: null } }
+  const forged = await app.execute({ ...envelope, command: { ...envelope.command, exitCode: 0 } } as unknown as typeof envelope, f.lead)
+  assert.equal(forged.ok, false)
+  assert.equal(Object.keys((await f.workflow()).checkAttempts).length, 0)
+  const accepted = unwrap<{ operationIds: string[] }>(await app.execute(envelope, f.lead))
+  assert.equal(accepted.operationIds.length, 1)
+  assert.equal(Object.values((await f.workflow()).checkAttempts).at(-1)!.exitCode, 0)
+  assert.equal((await f.store.read()).operations[accepted.operationIds[0]!]!.state, 'confirmed')
+  const count = Object.keys((await f.workflow()).checkAttempts).length
+  assert.deepEqual(await app.execute(envelope, f.lead), await app.execute(envelope, f.lead))
+  assert.equal(Object.keys((await f.workflow()).checkAttempts).length, count)
+  assert.equal(existsSync(join(f.repo.root, 'started')), false)
+})
+
+test('advance_prepares_missing_plan_and_executes_once_without_rerunning_failures', async t => {
+  const f = await fixture(t, 'process.exit(3)'), snapshot = await f.store.read()
+  await f.store.transact(snapshot.tip, draft => { delete draft.operations.check; draft.workflows[draft.localTasks['1']!.taskKey]!.checkPlans = {} })
+  const app = createApplication({ ...f.deps, workspace: f.workspace, executor: f.runner, backends: { get: () => { throw new Error('unused') } } })
+  await app.advance(1, f.lead)
+  const w = await f.workflow(), attempts = Object.values(w.checkAttempts)
+  assert.equal(attempts.length, 1)
+  assert.equal(attempts[0]!.exitCode, 3)
+  assert.equal(attempts[0]!.state, 'failed')
+  await app.advance(1, f.lead)
+  assert.equal(Object.keys((await f.workflow()).checkAttempts).length, 1)
+})
+
+test('concurrent_runners_keep_one_active_attempt_and_preserve_role_workspace', async t => {
+  const f = await fixture(t, 'setTimeout(()=>process.exit(0),100)'), role = await f.prepare('implement')
+  writeFileSync(join(role.cwd, 'user-only.txt'), 'keep this role file')
+  const second = new CheckRunner(f.deps)
+  t.after(() => second.dispose())
+  const outcomes = await Promise.all([f.runner.runCheck(f.action), second.runCheck(f.action)])
+  assert.equal(outcomes.filter(o => o.state === 'passed').length, 1)
+  assert.equal(outcomes.filter(o => o.state === 'unknown').length, 1)
+  assert.equal(Object.keys((await f.workflow()).checkAttempts).length, 1)
+  assert.equal(readFileSync(join(role.cwd, 'user-only.txt'), 'utf8'), 'keep this role file')
+  assert.ok(f.repo.git(['worktree', 'list', '--porcelain']).includes(role.cwd.replaceAll('\\', '/')))
+})

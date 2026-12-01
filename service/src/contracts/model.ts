@@ -407,6 +407,8 @@ export type CheckAttemptState = z.infer<typeof checkAttemptStateSchema>
 
 export const checkAttemptSchema = z.strictObject({
   attemptId: idSchema,
+  operationId: idSchema.optional(),
+  actionId: idSchema.optional(),
   stamp: versionStampSchema.optional(),
   taskKey: taskKeySchema,
   planId: idSchema,

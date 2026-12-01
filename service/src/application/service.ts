@@ -14,8 +14,9 @@ import { projectQuery } from './query.ts'
 import { currentStamp, deriveWorkflow, factsFromSnapshot } from '../domain/workflow.ts'
 import { applyTransition, prepareActions, sameStamp } from '../engine/operations.ts'
 import { createAdvance } from '../engine/advance.ts'
+import { planCheckCommand } from './checks.ts'
 
-const supported = new Set(['task.create', 'task.update', 'feedback', 'assignment.transition', 'design.submit', 'delivery.submit', 'decision.record', 'review.submit', 'control', 'advance'])
+const supported = new Set(['task.create', 'task.update', 'feedback', 'assignment.transition', 'design.submit', 'delivery.submit', 'decision.record', 'review.submit', 'control', 'advance', 'check.run'])
 const known = new Set([...supported, 'task.adopt', 'assignment.transition', 'design.submit', 'delivery.submit', 'acceptance.submit', 'check.run', 'advance'])
 function failure(code: BusinessError['code'], message: string): CommandResult { return { ok: false, error: { code, message, detail: null }, projection: null } }
 function authorizeCreate(actor: ActorContext, snapshot: ProjectSnapshot): void { if (actor.role !== 'coordinator' || !actor.scopes.includes('*') && !actor.scopes.includes('project:' + snapshot.project.projectId)) reject('authorization_required', 'coordinator with project scope required for task.create') }
@@ -187,7 +188,8 @@ export function createApplication(deps: ApplicationDeps): Application {
               const stamp = currentStamp(currentTask, factsFromSnapshot(draft, currentTask, currentWorkflow))
               if (!envelope.expectedVersion || !sameStamp(envelope.expectedVersion, stamp)) reject('stale_version', 'advance inputs moved')
               transition = { entityChanges: [], events: [], actions: deriveWorkflow(currentTask, factsFromSnapshot(draft, currentTask, currentWorkflow), draft.config.workflow).actions }
-            } else transition = decide(draft, verifiedEnvelope, actor, { now, idSeed: deps.ids.next('transition') })
+            } else if (command.kind === 'check.run') transition = planCheckCommand(draft, envelope, actor, now)
+            else transition = decide(draft, verifiedEnvelope, actor, { now, idSeed: deps.ids.next('transition') })
             applyTransition(draft, transition)
           }
           if (command.kind === 'delivery.submit') {
@@ -235,7 +237,7 @@ export function createApplication(deps: ApplicationDeps): Application {
         put(draft.requests, key, { requestId: envelope.requestId, digest: requestDigest, actorId: actor.principalId, taskId: task.taskId, operationId, operationIds: actionOperations.map(op => op.operationId), result })
         return result
       })
-      if (command.kind === 'advance') {
+      if (command.kind === 'advance' || command.kind === 'check.run') {
         // Intent and its response are already committed. Reconciliation failure cannot undo acceptance.
         try { await advance(command.taskId, actor) } catch { /* A later advance/query resumes from the persisted intent. */ }
       }

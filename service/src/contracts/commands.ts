@@ -386,6 +386,13 @@ export interface ApplicationDeps<TWorkspace = unknown, TExecutor = unknown> {
   ids: IdSource
 }
 
+/** Frozen check identity; commands never supply argv, process references or trusted results. */
+export const checkActionSchema = z.strictObject({
+  actionId: idSchema, kind: z.literal('run_checks'), stamp: versionStampSchema,
+  payload: z.strictObject({ taskId: taskIdSchema, planId: idSchema, checkId: idSchema.nullable() }),
+})
+export type CheckAction = z.infer<typeof checkActionSchema>
+
 /** Portable workspace intent. Machine paths exist only in the verified local DTO / local registry. */
 export const workspaceRoleSchema = roleSchema.exclude(['coordinator'])
 export const workspaceActionSchema = z.strictObject({

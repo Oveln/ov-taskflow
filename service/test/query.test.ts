@@ -95,9 +95,11 @@ test('expected_business_rejections_are_results_and_unsupported_commands_name_cap
   const f = await setup(t)
   await f.app.execute(createEnvelope('__proto__'), actor)
   const before = await f.store.read()
+  // B3 executes version-bound checks, so check.run is a supported command now. Without a current
+  // delivery the same envelope is a normal business rejection, not a missing local capability.
   const unsupported = await f.call({ kind: 'check.run', taskId: 1, revisionId: 'r', planId: 'p', checkId: null, attemptId: null })
   assert.equal(unsupported.ok, false)
-  if (!unsupported.ok) { assert.equal(unsupported.error.code, 'capability_missing'); assert.match(unsupported.error.message, /check.run/) }
+  if (!unsupported.ok) { assert.equal(unsupported.error.code, 'stale_version'); assert.doesNotMatch(unsupported.error.message, /capability_missing/) }
   const denied = await f.app.execute(createEnvelope('denied'), { ...actor, role: 'review' })
   assert.equal(denied.ok, false)
   if (!denied.ok) assert.equal(denied.error.code, 'authorization_required')

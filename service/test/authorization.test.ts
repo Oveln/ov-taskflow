@@ -2,7 +2,6 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { CapabilityStore } from '../src/server/auth.ts'
@@ -125,11 +124,24 @@ test('handover_invalidates_the_previous_owner_capability', async (t) => {
 test('capability_store_rejects_an_existing_untrusted_directory', async (t) => {
   // A directory another local principal can write is part of the authentication trust boundary:
   // it must be refused before issuance or verification, even if a valid-looking record exists.
-  const directory = mkdtempSync(join(tmpdir(), 'taskflow-unsafe-capability-'))
+  // Both sides are constructed explicitly instead of inheriting the precondition from the host
+  // TEMP location: the fixture is a real writable directory under the repository, while the
+  // trusted root is the platform system root, whose write principals are strictly narrower (the
+  // current user and the sandbox capability that writes this workspace cannot write it). On
+  // POSIX the fixture is widened with 0777 and the platform check does not consult the root.
+  const trustedRoot = process.platform === 'win32' ? (process.env.SystemRoot ?? 'C:\\Windows') : '/'
+  const directory = mkdtempSync(join(process.cwd(), '.b3-untrusted-capability-'))
   t.after(() => rmSync(directory, { recursive: true, force: true }))
-  // On Windows the worktree directory inherits write grants from the sandbox ACL; on POSIX we
-  // explicitly widen the fixture. Both are real untrusted directories, not simulated flags.
   if (process.platform !== 'win32') chmodSync(directory, 0o777)
+  // Prove the fixture is genuinely untrusted for the boundary reason, never a parse failure, so
+  // this test cannot pass because of a fail-closed parser error or a broad trusted root.
+  const fixtureAssessment = assessDirectoryPermissions(directory, { trustedRoot })
+  assert.equal(fixtureAssessment.private, false, 'fixture must be a real untrusted directory: ' + fixtureAssessment.detail)
+  assert.match(fixtureAssessment.detail, process.platform === 'win32' ? /can write the credential store but cannot write the trusted project root/i : /group\/world permissions/i)
+  // Positive counterpart on the same real directory: relative to the repository root used by the
+  // deployment (and by the other capability tests) it is private, so the deployment premise holds.
+  const repositoryAssessment = assessDirectoryPermissions(directory, { trustedRoot: process.cwd() })
+  assert.equal(repositoryAssessment.private, true, 'the same fixture must be private relative to the repository root: ' + repositoryAssessment.detail)
   const crafted = 'crafted-secret-' + 'k'.repeat(40)
   writeFileSync(join(directory, createHash('sha256').update(crafted).digest('hex') + '.json'), JSON.stringify({
     schemaVersion: 1,
@@ -142,8 +154,8 @@ test('capability_store_rejects_an_existing_untrusted_directory', async (t) => {
     revokedAt: null,
   }), { mode: 0o600 })
   let id = 0
-  const store = new CapabilityStore({ directory, trustedRoot: process.cwd(), clock: { now: () => NOW }, ids: { next: (prefix: string) => prefix + '-' + ++id }, secrets: { nextSecret: () => 'fresh-secret-' + 'm'.repeat(40) } })
-  await assert.rejects(() => store.issue(scope()), /capability directory|permission|private|trust/i)
+  const store = new CapabilityStore({ directory, trustedRoot, clock: { now: () => NOW }, ids: { next: (prefix: string) => prefix + '-' + ++id }, secrets: { nextSecret: () => 'fresh-secret-' + 'm'.repeat(40) } })
+  await assert.rejects(() => store.issue(scope()), /capability directory|permission|private|trust|authorization_required/i)
   await assert.rejects(() => store.verify(crafted), /capability directory|permission|private|trust|authorization_required/i)
 })
 
