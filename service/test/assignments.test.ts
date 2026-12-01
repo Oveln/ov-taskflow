@@ -1,10 +1,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, writeFileSync } from 'node:fs'
+import { existsSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { applicationFixture, scenario, unwrap } from './helpers.ts'
+import { createApplication } from '../src/application/service.ts'
 import { createAssignmentService } from '../src/application/assignments.ts'
+import { digest } from '../src/domain/review.ts'
+import { requestDigest } from '../src/engine/operations.ts'
 import { decide } from '../src/domain/decisions.ts'
 import { deriveWorkflow, currentStamp, factsFromSnapshot } from '../src/domain/workflow.ts'
 import { workspaceActionSchema } from '../src/contracts/commands.ts'
@@ -238,8 +241,8 @@ test('feedback_immediate_and_old_source_replays_keep_the_persisted_identity', as
   assert.equal(assignmentA.operationId, first.continuation.operationId, 'the feedback transaction links the assignment to the persisted operation')
   const operationA = (await f.store.read()).operations[first.continuation.operationId!]
   assert.ok(operationA, 'the returned operation must exist in the authoritative store')
-  assert.equal((operationA.action!.payload as Record<string, unknown>).assignmentId, first.continuation.assignmentId)
   assert.equal((operationA.action!.payload as Record<string, unknown>).role, 'implement')
+  assert.deepEqual(assignmentA.sessionRef, session('implement-session'), 'the assignment carries the role/session identity; the frozen action is not rewritten')
 
   const immediate = unwrap<{ duplicateSource: boolean; continuation: Continuation }>(
     await f.call('feedback', { taskId: 1, sourceRef: 'source-A', rawText: '  verbatim A\t ', targetRole: 'implement' }),
@@ -432,6 +435,112 @@ test('prepare_is_blocked_for_paused_closed_moved_and_uncertain_tasks_on_both_ent
   const snapshot = await uncertain.store.read()
   await uncertain.store.transact(snapshot.tip, (draft) => { draft.operations[packet.operationId]!.state = 'uncertain' })
   await assert.rejects(() => uncertain.assignments.prepareAssignment(1, 'implement', uncertain.lead), /stale_version/)
+})
+
+test('feedback_then_advance_keeps_the_frozen_action_and_identity', async (t) => {
+  const f = await applicationFixture(t, { designRequired: false })
+  const implement = await f.assignments.prepareAssignment(1, 'implement', f.lead, { sessionRef: session('implement-session') }) as Packet
+  const actor = await f.capabilities.verify(implement.capability!.secret)
+  unwrap(await f.assignments.ackAssignment({ taskId: 1, assignmentId: implement.assignmentId }, actor))
+  const feedback = unwrap<{ continuation: Continuation }>(
+    await f.call('feedback', { taskId: 1, sourceRef: 'advance-source', rawText: 'advance after feedback', targetRole: 'implement' }),
+  )
+  const assignment = (await f.workflow()).assignments[feedback.continuation.assignmentId!]!
+  assert.ok(assignment.operationId)
+  const before = structuredClone((await f.store.read()).operations[assignment.operationId!]!.action)
+  const advance = await f.call('advance', { taskId: 1 }, f.lead)
+  assert.equal(advance.ok, true, JSON.stringify(advance))
+  const after = (await f.store.read()).operations[assignment.operationId!]!
+  assert.deepEqual(after.action, before, 'a persisted frozen action must never be rewritten')
+  assert.equal((await f.workflow()).assignments[feedback.continuation.assignmentId!]!.operationId, assignment.operationId)
+})
+
+test('prepare_retry_blocks_after_the_bound_workspace_is_lost', async (t) => {
+  const f = await applicationFixture(t, { designRequired: false })
+  const packet = await f.assignments.prepareAssignment(1, 'implement', f.lead, { sessionRef: session('lost-session') }) as Packet
+  const actor = await f.capabilities.verify(packet.capability!.secret)
+  unwrap(await f.assignments.ackAssignment({ taskId: 1, assignmentId: packet.assignmentId }, actor))
+  const area = await f.workspace.verify(packet.workspaceId!, packet.stamp)
+  rmSync(area.cwd, { recursive: true, force: true })
+
+  await assert.rejects(() => f.assignments.prepareAssignment(1, 'implement', f.lead, { sessionRef: session('lost-session') }), /continuation_unavailable/)
+  const command = await f.call('assignment.transition', { action: 'prepare', taskId: 1, assignmentId: null, reviewerId: null, role: 'implement', sessionRef: session('lost-session'), reason: null }, f.lead)
+  assert.equal(command.ok, false)
+  if (!command.ok) assert.ok(['continuation_unavailable', 'workspace_conflict'].includes(command.error.code), command.error.code)
+  assert.equal((await f.workflow()).assignments[packet.assignmentId]!.workspaceId, packet.workspaceId, 'the original recovery identity is preserved')
+  assert.equal(existsSync(area.cwd), false, 'no empty replacement area is created')
+})
+
+test('old_source_replay_uses_the_frozen_task_book_after_requirements_update', async (t) => {
+  const f = await applicationFixture(t, { designRequired: false })
+  const implement = await f.assignments.prepareAssignment(1, 'implement', f.lead, { sessionRef: session('frozen-session') }) as Packet
+  const actor = await f.capabilities.verify(implement.capability!.secret)
+  unwrap(await f.assignments.ackAssignment({ taskId: 1, assignmentId: implement.assignmentId }, actor))
+  const first = unwrap<{ continuation: Continuation }>(
+    await f.call('feedback', { taskId: 1, sourceRef: 'frozen-source', rawText: 'old requirements feedback', targetRole: 'implement' }),
+  )
+  assert.ok(first.continuation.instructions.split('\n').includes('requirements'))
+
+  const update = await f.call('task.update', { taskId: 1, title: null, body: 'new requirements after source', acceptance: null, target: null, policy: null }, f.lead)
+  assert.equal(update.ok, true, JSON.stringify(update))
+  const replay = unwrap<{ duplicateSource: boolean; continuation: Continuation }>(
+    await f.call('feedback', { taskId: 1, sourceRef: 'frozen-source', rawText: 'old requirements feedback', targetRole: 'implement' }),
+  )
+  assert.equal(replay.duplicateSource, true)
+  assert.equal(replay.continuation.assignmentId, first.continuation.assignmentId)
+  assert.equal(replay.continuation.instructions.includes('new requirements after source'), false, 'no current body may be attached to the old stamp')
+  assert.ok(replay.continuation.instructions.split('\n').includes('requirements'), 'the frozen requirements body is replayed')
+  assert.ok(replay.continuation.instructions.includes('requirements=1'), 'the old stamp stays old')
+  const operation = (await f.store.read()).operations[first.continuation.operationId!]!
+  const frozen = operation.frozenRequest as Record<string, unknown>
+  assert.equal((frozen.task as Record<string, unknown>).body, 'requirements')
+})
+
+test('interrupted_prepare_preserves_the_original_request_identity', async (t) => {
+  const f = await applicationFixture(t, { designRequired: false })
+  let failOnce = true
+  const flaky: WorkspacePort = {
+    ensure: async (action) => {
+      if (failOnce) { failOnce = false; throw new Error('simulated interruption after intent commit') }
+      return f.workspace.ensure(action)
+    },
+    verify: (id, stamp) => f.workspace.verify(id, stamp),
+    attach: (input, actor) => f.workspace.attach(input, actor),
+  }
+  const app = createApplication({ store: f.store, workspace: flaky, executor: null, backends: { get: () => { throw new Error('no remote backend') } }, clock: f.deps.clock, ids: f.deps.ids })
+  const snapshot = await f.store.read()
+  const task = snapshot.localTasks['1']!
+  const stamp = currentStamp(task, factsFromSnapshot(snapshot, task, snapshot.workflows[task.taskKey]!))
+  const original: CommandEnvelope = {
+    schemaVersion: 1,
+    requestId: 'original-prepare-request',
+    expectedVersion: stamp,
+    command: { kind: 'assignment.transition', action: 'prepare', taskId: 1, assignmentId: null, reviewerId: null, role: 'implement', sessionRef: session('original-session'), reason: null },
+  }
+  let interrupted = false
+  try { await app.execute(original, f.lead) } catch (error) { interrupted = String(error).includes('simulated interruption') }
+  assert.equal(interrupted, true)
+
+  const pending = (await f.store.read()).requests[digest(original.requestId)]!
+  assert.equal(pending.pending, true, 'the original request identity is persisted with the first intent transaction')
+  assert.equal(pending.digest, requestDigest(original, f.lead))
+  assert.equal(pending.actorId, f.lead.principalId)
+  const assignment = Object.values((await f.workflow()).assignments).find((candidate) => candidate.role === 'implement')!
+  assert.deepEqual(assignment.sessionRef, session('original-session'))
+
+  const altered = structuredClone(original)
+  if (altered.command.kind !== 'assignment.transition') throw new Error('fixture')
+  altered.command.sessionRef = session('different-session')
+  const refused = await app.execute(altered, f.lead)
+  assert.equal(refused.ok, false)
+  if (!refused.ok) assert.equal(refused.error.code, 'request_digest_mismatch')
+  assert.deepEqual((await f.workflow()).assignments[assignment.assignmentId]!.sessionRef, session('original-session'), 'a different input cannot take the request identity')
+
+  const resumed = await app.execute(original, f.lead)
+  assert.equal(resumed.ok, true, JSON.stringify(resumed))
+  if (resumed.ok) assert.deepEqual((resumed.data as { sessionRef: unknown }).sessionRef, session('original-session'))
+  const completed = (await f.store.read()).requests[digest(original.requestId)]!
+  assert.notEqual(completed.pending, true)
 })
 
 test('packet_contains_verbatim_feedback_and_review_preparation_waits_for_its_phase', async (t) => {

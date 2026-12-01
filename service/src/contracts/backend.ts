@@ -171,6 +171,8 @@ export const requestRecordSchema = z.strictObject({
   taskId: z.number().int().positive(),
   operationId: idSchema,
   operationIds: z.array(idSchema).optional(),
+  /** A prepare intent whose side effects have not completed yet; recovery may only finish it. */
+  pending: z.boolean().optional(),
   result: jsonValueSchema,
 })
 export type RequestRecord = z.infer<typeof requestRecordSchema>

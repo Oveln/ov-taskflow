@@ -8,14 +8,13 @@ import { reject } from '../domain/review.ts'
 /**
  * Credential storage is a local trust boundary. A capability directory must never be writable by a
  * principal that cannot already write the authoritative project root: such a principal can rewrite
- * the Git ledger anyway, while a wider directory would let it forge local authentication records.
+ * the Git ledger anyway, while a wider directory could let it forge local authentication records.
  *
  * POSIX: owner-only 0700 directory and 0600 files.
- * Windows: the DACL is read with icacls (argv, file-backed stdio, no shell). Write-capable
- * principals must be the current user, SYSTEM, Administrators, or principals that can already
- * write the explicit trusted project root. The root itself must not be writable by a broad group.
- * We also attempt an owner-only ACL on a directory we just created; this host denies ACL changes,
- * so the inherited DACL is verified instead and the operation fails closed when it is not trusted.
+ * Windows: the DACL is read with icacls (argv, file-backed stdio, no shell) and every ACE is parsed
+ * into its concrete rights. Write-capable principals must be the current user, SYSTEM,
+ * Administrators, or principals that can already write the explicit trusted project root. Any
+ * unknown right, malformed ACE or unparsable entry fails closed (never silently cleared).
  */
 export interface PermissionAssessment {
   private: boolean
@@ -28,6 +27,30 @@ export interface PermissionOptions {
   trustedRoot?: string
 }
 
+export interface WindowsAclIdentity {
+  name: string
+  sid: string
+}
+
+export interface ParsedAce {
+  principal: string
+  rights: string[]
+  deny: boolean
+}
+
+export interface AclParseResult {
+  aces: ParsedAce[]
+  error: string | null
+}
+
+export interface WindowsAclEvaluationInput {
+  directoryPath: string
+  directoryAcl: string
+  rootPath: string
+  rootAcl: string
+  identity: WindowsAclIdentity
+}
+
 interface ToolResult {
   status: number | null
   stdout: string
@@ -35,12 +58,32 @@ interface ToolResult {
 }
 
 const BROAD_PRINCIPALS: ReadonlySet<string> = new Set([
-  'everyone',
-  'builtin\\users',
-  'nt authority\\authenticated users',
-  'nt authority\\interactive',
-  'nt authority\\anonymous logon',
-  'builtin\\guests',
+  'everyone', 's-1-1-0',
+  'builtin\\users', 's-1-5-32-545',
+  'nt authority\\authenticated users', 's-1-5-11',
+  'nt authority\\interactive', 's-1-5-4',
+  'nt authority\\anonymous logon', 's-1-5-7',
+  'builtin\\guests', 's-1-5-32-546',
+])
+
+/** Parenthesised ACE markers, never rights. */
+const ACE_FLAGS: ReadonlySet<string> = new Set(['I', 'OI', 'CI', 'IO', 'NP', 'DENY', 'ID'])
+
+/**
+ * Rights that can create/modify/replace content, change the DACL or change the owner. Includes the
+ * compact aliases icacls prints and long explanatory aliases used by some hosts.
+ */
+const WRITE_RIGHTS: ReadonlySet<string> = new Set([
+  'F', 'M', 'W', 'D', 'DC', 'WD', 'AD', 'WA', 'WO', 'WDAC', 'GA', 'GW', 'WEA', 'DE', 'DS', 'DT', 'SD',
+  'FULL', 'MODIFY', 'WRITE', 'DELETE', 'DELETECHILD', 'WRITEDATA', 'APPENDDATA', 'WRITEATTRIBUTES',
+  'WRITEEA', 'WRITEOWNER', 'WRITEDAC', 'GENERICALL', 'GENERICWRITE',
+])
+
+/** Known non-write rights; everything outside both sets fails closed. */
+const NON_WRITE_RIGHTS: ReadonlySet<string> = new Set([
+  'N', 'R', 'RX', 'X', 'S', 'RD', 'RC', 'RA', 'REA', 'AS', 'GR', 'GE', 'MA', 'NW',
+  'READ', 'EXECUTE', 'SYNCHRONIZE', 'READDATA', 'READCONTROL', 'READATTRIBUTES', 'READ_EA',
+  'MAXIMUM_ALLOWED', 'NO_ACCESS',
 ])
 
 function runTool(executable: string, argv: string[]): ToolResult {
@@ -76,10 +119,9 @@ function posixAssessment(path: string, directory: boolean): PermissionAssessment
   return { private: true, platform: 'posix', detail: 'owner-only permissions' }
 }
 
-interface WindowsIdentity { name: string; sid: string }
-let cachedIdentity: WindowsIdentity | null = null
+let cachedIdentity: WindowsAclIdentity | null = null
 
-function windowsIdentity(): WindowsIdentity {
+function windowsIdentity(): WindowsAclIdentity {
   if (cachedIdentity !== null) return cachedIdentity
   const user = runTool('whoami', ['/user'])
   const name = runTool('whoami', [])
@@ -92,65 +134,105 @@ function windowsIdentity(): WindowsIdentity {
   return cachedIdentity
 }
 
-function trustedWindowsPrincipal(principal: string): boolean {
-  const identity = windowsIdentity()
-  const normalized = principal.trim().toLowerCase()
-  return normalized === identity.name.toLowerCase() || normalized === identity.sid.toLowerCase() || normalized === 'nt authority\\system' || normalized === 's-1-5-18' || normalized === 'builtin\\administrators' || normalized === 's-1-5-32-544'
+function normalizePrincipal(principal: string): string {
+  return principal.trim().replace(/^\*/u, '').toLowerCase()
 }
 
-const WRITE_RIGHTS: ReadonlySet<string> = new Set(['F', 'M', 'W', 'D', 'DC', 'WD', 'AD', 'DE', 'GA', 'GW'])
+function trustedWindowsPrincipal(principal: string, identity: WindowsAclIdentity): boolean {
+  const normalized = normalizePrincipal(principal)
+  return normalized === normalizePrincipal(identity.name) || normalized === normalizePrincipal(identity.sid) ||
+    normalized === 'nt authority\\system' || normalized === 's-1-5-18' ||
+    normalized === 'builtin\\administrators' || normalized === 's-1-5-32-544'
+}
 
-function parseWindowsAces(path: string, output: string): { principal: string; flags: string[] }[] {
+function classifyToken(token: string): 'flag' | 'write' | 'nonwrite' | 'unknown' {
+  const upper = token.trim().toUpperCase()
+  if (upper.length === 0) return 'unknown'
+  if (ACE_FLAGS.has(upper)) return 'flag'
+  if (WRITE_RIGHTS.has(upper)) return 'write'
+  if (NON_WRITE_RIGHTS.has(upper)) return 'nonwrite'
+  return 'unknown'
+}
+
+/**
+ * Parse one icacls output. Every parenthesised token is a marker or a (possibly comma separated)
+ * concrete right; unknown tokens and unparsable lines are reported as errors so callers fail closed.
+ */
+export function parseWindowsAcl(path: string, output: string): AclParseResult {
   const lines = output.replaceAll('\r\n', '\n').split('\n').filter((line) => line.trim().length > 0)
-  const aces: { principal: string; flags: string[] }[] = []
+  const aces: ParsedAce[] = []
   for (let index = 0; index < lines.length; index += 1) {
-    let line = lines[index]!.trim()
+    let line = lines[index]!
     if (index === 0) {
-      if (!line.toLowerCase().startsWith(path.toLowerCase())) continue
+      if (!line.toLowerCase().startsWith(path.toLowerCase())) return { aces: [], error: 'ACL output does not start with the requested path' }
       line = line.slice(path.length).trim()
+      if (line.length === 0) return { aces: [], error: 'ACL output has no entries' }
+    } else {
+      line = line.trim()
     }
+    if (!line.includes('(')) continue
     const match = /^(.*?):((?:\([^()]*\))+)$/u.exec(line)
-    if (match === null) continue
+    if (match === null) return { aces: [], error: 'unparsable ACL entry: ' + line }
     const principal = match[1]!.trim()
-    if (/mandatory label/iu.test(principal)) continue
-    const flags = [...match[2]!.matchAll(/\(([^()]*)\)/gu)].map((entry) => entry[1]!)
-    if (flags.includes('DENY')) continue
-    aces.push({ principal, flags })
+    if (principal.length === 0) return { aces: [], error: 'ACL entry has no principal' }
+    const rights: string[] = []
+    let deny = false
+    for (const group of match[2]!.matchAll(/\(([^()]*)\)/gu)) {
+      for (const token of group[1]!.split(',')) {
+        const classification = classifyToken(token)
+        if (classification === 'unknown') return { aces: [], error: 'unrecognised ACE right: ' + token.trim() }
+        if (classification === 'flag') {
+          if (token.trim().toUpperCase() === 'DENY') deny = true
+          continue
+        }
+        if (classification === 'write') rights.push(token.trim().toUpperCase())
+      }
+    }
+    aces.push({ principal, rights, deny })
   }
-  return aces
+  return { aces, error: null }
 }
 
-function writePrincipals(path: string): { principals: Set<string>; detail: string } | { principals: null; detail: string } {
-  const result = runTool('icacls', [path])
-  if (result.status !== 0) return { principals: null, detail: 'icacls could not read ' + path + ': ' + result.stderr.trim() }
+function writePrincipalsFromAces(aces: ParsedAce[]): Set<string> {
   const principals = new Set<string>()
-  for (const ace of parseWindowsAces(path, result.stdout)) {
-    if (ace.flags.some((flag) => WRITE_RIGHTS.has(flag))) principals.add(ace.principal.trim().toLowerCase())
+  for (const ace of aces) {
+    if (ace.deny) continue
+    if (ace.rights.length > 0) principals.add(normalizePrincipal(ace.principal))
   }
-  return { principals, detail: '' }
+  return principals
+}
+
+/** Pure evaluation used by the store and by focused permission tests. */
+export function evaluateWindowsAcl(input: WindowsAclEvaluationInput): PermissionAssessment {
+  const directory = parseWindowsAcl(input.directoryPath, input.directoryAcl)
+  if (directory.error !== null) return { private: false, platform: 'windows', detail: 'cannot parse credential ACL: ' + directory.error }
+  const root = parseWindowsAcl(input.rootPath, input.rootAcl)
+  if (root.error !== null) return { private: false, platform: 'windows', detail: 'cannot parse trusted-root ACL: ' + root.error }
+  const directoryWriters = writePrincipalsFromAces(directory.aces)
+  const rootWriters = writePrincipalsFromAces(root.aces)
+  if (directoryWriters.size === 0) return { private: false, platform: 'windows', detail: 'the credential entry is not writable by the current user' }
+  if (rootWriters.size === 0) return { private: false, platform: 'windows', detail: 'the trusted project root has no writable principal' }
+  for (const principal of rootWriters) {
+    if (BROAD_PRINCIPALS.has(principal)) return { private: false, platform: 'windows', detail: 'the trusted project root is writable by a broad group (' + principal + ')' }
+  }
+  if (!directoryWriters.has(normalizePrincipal(input.identity.name)) && !directoryWriters.has(normalizePrincipal(input.identity.sid))) {
+    return { private: false, platform: 'windows', detail: 'the current user cannot write the credential entry' }
+  }
+  for (const principal of directoryWriters) {
+    if (trustedWindowsPrincipal(principal, input.identity)) continue
+    if (rootWriters.has(principal)) continue
+    return { private: false, platform: 'windows', detail: 'principal ' + principal + ' can write the credential store but cannot write the trusted project root' }
+  }
+  return { private: true, platform: 'windows', detail: 'write access is limited to this user, SYSTEM, Administrators and principals that already control the trusted project root' }
 }
 
 function windowsAssessment(path: string, trustedRoot: string | undefined): PermissionAssessment {
   if (trustedRoot === undefined) return { private: false, platform: 'windows', detail: 'a trusted project root is required to prove the Windows credential directory boundary' }
-  const directory = writePrincipals(path)
-  if (directory.principals === null) return { private: false, platform: 'windows', detail: directory.detail }
-  if (directory.principals.size === 0) return { private: false, platform: 'windows', detail: 'the credential entry is not writable by the current user' }
-  const root = writePrincipals(trustedRoot)
-  if (root.principals === null) return { private: false, platform: 'windows', detail: 'cannot verify the trusted project root: ' + root.detail }
-  if (root.principals.size === 0) return { private: false, platform: 'windows', detail: 'the trusted project root has no writable principal' }
-  for (const principal of root.principals) {
-    if (BROAD_PRINCIPALS.has(principal)) return { private: false, platform: 'windows', detail: 'the trusted project root is writable by a broad group (' + principal + ')' }
-  }
-  const identity = windowsIdentity()
-  if (!directory.principals.has(identity.name.toLowerCase()) && !directory.principals.has(identity.sid.toLowerCase())) {
-    return { private: false, platform: 'windows', detail: 'the current user cannot write the credential entry' }
-  }
-  for (const principal of directory.principals) {
-    if (trustedWindowsPrincipal(principal)) continue
-    if (root.principals.has(principal)) continue
-    return { private: false, platform: 'windows', detail: 'principal ' + principal + ' can write the credential store but cannot write the trusted project root' }
-  }
-  return { private: true, platform: 'windows', detail: 'write access is limited to this user, SYSTEM, Administrators and principals that already control the trusted project root' }
+  const directory = runTool('icacls', [path])
+  if (directory.status !== 0) return { private: false, platform: 'windows', detail: 'icacls could not read ' + path + ': ' + directory.stderr.trim() }
+  const root = runTool('icacls', [trustedRoot])
+  if (root.status !== 0) return { private: false, platform: 'windows', detail: 'icacls could not read the trusted project root: ' + root.stderr.trim() }
+  return evaluateWindowsAcl({ directoryPath: path, directoryAcl: directory.stdout, rootPath: trustedRoot, rootAcl: root.stdout, identity: windowsIdentity() })
 }
 
 function assess(path: string, directory: boolean, options: PermissionOptions): PermissionAssessment {

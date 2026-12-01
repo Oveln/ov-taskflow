@@ -1,6 +1,7 @@
 import type { GitProjectStore, ProjectSnapshot } from '../contracts/backend.ts'
 import type { Clock, CommandEnvelope, CommandResult, IdSource, VerifiedWorkspace, WorkspaceAction, WorkspacePort } from '../contracts/commands.ts'
 import { workspaceActionSchema, workspaceRoleSchema } from '../contracts/commands.ts'
+import type { ProjectConfig } from '../contracts/config.ts'
 import type {
   ActorContext, Assignment, AssignmentState, EvidenceLevel, Feedback, JsonValue, Operation, Role,
   SessionRef, Task, TaskId, VersionStamp, WaitingFor, WorkflowState,
@@ -59,6 +60,17 @@ export interface PrepareAssignmentOptions {
   expectedVersion?: VersionStamp | null
 }
 
+/** Application-only recovery identity persisted before any side effect. */
+export interface PrepareRequestIdentity {
+  requestId: string
+  digest: string
+  actorId: string
+}
+
+export interface PrepareAssignmentRecordOptions extends PrepareAssignmentOptions {
+  request?: PrepareRequestIdentity
+}
+
 export interface AssignmentAck {
   taskId: TaskId
   assignmentId: string
@@ -102,6 +114,7 @@ export interface AssignmentRecordDeps {
 interface PrepareInDraftInput {
   task: Task
   workflow: WorkflowState
+  config: ProjectConfig
   assignmentId: string
   role: Role
   reviewerId: string | null
@@ -254,8 +267,8 @@ function findDispatchOperation(operations: Record<string, Operation>, assignment
   return Object.values(operations).find((operation) => operation.action?.kind === 'dispatch_assignment' && payloadObject(operation)?.assignmentId === assignmentId && operation.state !== 'failed')
 }
 
-function roleInstructions(role: Role, reviewerId: string | null, snapshot: ProjectSnapshot): string[] {
-  const reviewer = reviewerId === null ? undefined : snapshot.config.workflow.reviewers.find((line) => line.id === reviewerId)
+function roleInstructions(role: Role, reviewerId: string | null, config: ProjectConfig | null): string[] {
+  const reviewer = reviewerId === null || config === null ? undefined : config.workflow.reviewers.find((line) => line.id === reviewerId)
   if (role === 'implement') return ['instructions: implement only from the bound implementation workspace; submit a new revision with every declared fix; never approve your own work']
   if (role === 'review') return [
     'instructions: review the exact bound revision and head; every configured review line must approve before the next phase',
@@ -267,7 +280,7 @@ function roleInstructions(role: Role, reviewerId: string | null, snapshot: Proje
   return ['instructions: coordinate only; never impersonate a role']
 }
 
-function buildInstructions(task: Task, workflow: WorkflowState, role: Role, reviewerId: string | null, sessionRef: SessionRef | null, stamp: VersionStamp, snapshot: ProjectSnapshot, feedbackOverride?: Feedback[]): string {
+function buildInstructions(task: Task, workflow: WorkflowState, role: Role, reviewerId: string | null, sessionRef: SessionRef | null, stamp: VersionStamp, config: ProjectConfig | null, feedbackOverride?: Feedback[]): string {
   const lines = [
     'task ' + task.taskId + ' (' + task.taskKey + '): ' + task.title,
     'requirements:',
@@ -282,7 +295,7 @@ function buildInstructions(task: Task, workflow: WorkflowState, role: Role, revi
     lines.push('feedback (verbatim, source preserved):')
     for (const entry of feedback) lines.push('[' + entry.sourceRef + ' -> ' + entry.targetRole + '] ' + entry.rawText)
   }
-  lines.push(...roleInstructions(role, reviewerId, snapshot))
+  lines.push(...roleInstructions(role, reviewerId, config))
   return lines.join('\n')
 }
 
@@ -306,7 +319,7 @@ function buildPacket(snapshot: ProjectSnapshot, task: Task, workflow: WorkflowSt
     sessionRef: assignment.sessionRef,
     evidenceLevel: assignment.evidenceLevel,
     waitingFor: assignmentWaitingFor(assignment),
-    instructions: buildInstructions(task, workflow, assignment.role, assignment.reviewerId ?? null, assignment.sessionRef, stamp, snapshot),
+    instructions: buildInstructions(task, workflow, assignment.role, assignment.reviewerId ?? null, assignment.sessionRef, stamp, snapshot.config),
     feedback: relevantFeedback(workflow, assignment.role),
     stamp,
     capability,
@@ -325,33 +338,6 @@ function candidateMatches(operation: Operation, input: PrepareInDraftInput): boo
   return stampMatches(operation.stamp, input.stamp)
 }
 
-/** Attach the assignment identity to an already persisted dispatch intent before any execution. */
-function linkDispatchOperation(operation: Operation, assignment: Assignment, input: PrepareInDraftInput, now: string): void {
-  if (operation.action === undefined) return
-  operation.action = {
-    ...operation.action,
-    payload: {
-      ...(payloadObject(operation) ?? {}),
-      taskId: input.task.taskId,
-      taskKey: input.task.taskKey,
-      role: input.role,
-      assignmentId: assignment.assignmentId,
-      reviewerId: input.reviewerId,
-      sessionRef: input.sessionRef,
-      workspaceId: input.workspaceId,
-    },
-  }
-  const frozen = operation.frozenRequest
-  if (frozen !== undefined && frozen !== null && typeof frozen === 'object' && !Array.isArray(frozen)) {
-    operation.frozenRequest = {
-      ...frozen,
-      assignment: { assignmentId: assignment.assignmentId, role: input.role, reviewerId: input.reviewerId, sessionRef: input.sessionRef, workspaceId: input.workspaceId },
-    }
-  }
-  operation.updatedAt = now
-  assignment.operationId = operation.operationId
-}
-
 /** Persist the prepared assignment, its planned dispatch intent and its B1 workspace intent. */
 function prepareInDraft(draft: ProjectSnapshot, input: PrepareInDraftInput, context: PlannerContext): PreparedAssignmentInDraft {
   const existing = own(input.workflow.assignments, input.assignmentId)
@@ -360,7 +346,12 @@ function prepareInDraft(draft: ProjectSnapshot, input: PrepareInDraftInput, cont
   const actionId = workspaceActionId(input.assignmentId, input.workspaceId)
   const workspaceOperation = findWorkspaceOperation(draft.operations, actionId)
   if (existing && dispatch && workspaceOperation) {
-    linkDispatchOperation(dispatch, existing, input, context.now)
+    // A frozen action is never rewritten. The assignment link lives on the assignment record.
+    if (existing.operationId !== dispatch.operationId) {
+      existing.operationId = dispatch.operationId
+      existing.updatedAt = context.now
+      put(input.workflow.assignments, existing.assignmentId, existing)
+    }
     return { assignment: existing, operation: dispatch, actionId: dispatch.action?.actionId ?? '', workspaceId: input.workspaceId, workspaceOperationId: workspaceOperation.operationId }
   }
 
@@ -398,7 +389,7 @@ function prepareInDraft(draft: ProjectSnapshot, input: PrepareInDraftInput, cont
         stamp: { ...input.stamp },
         payload: { taskId: input.task.taskId, taskKey: input.task.taskKey, role: input.role, assignmentId: assignment.assignmentId, reviewerId: input.reviewerId, sessionRef: input.sessionRef, workspaceId: input.workspaceId },
       },
-      frozenRequest: { task: input.task, stamp: input.stamp, sessionRef: input.sessionRef, reviewerId: input.reviewerId, workspaceId: input.workspaceId, feedback: input.workflow.feedback },
+      frozenRequest: { task: input.task, config: input.config, stamp: input.stamp, sessionRef: input.sessionRef, reviewerId: input.reviewerId, workspaceId: input.workspaceId, feedback: input.workflow.feedback },
       claim: { actorId: input.ownerId, role: input.role, taskId: input.task.taskId },
       lease: null,
       history: [],
@@ -413,9 +404,8 @@ function prepareInDraft(draft: ProjectSnapshot, input: PrepareInDraftInput, cont
       updatedAt: now,
     })
     put(draft.operations, operationId, operation)
-  } else {
-    linkDispatchOperation(operation, assignment, input, now)
   }
+  // The persisted action stays exactly as derived; only the additive assignment link changes.
   assignment.operationId = operation.operationId
   put(input.workflow.assignments, assignment.assignmentId, assignment)
 
@@ -431,7 +421,7 @@ function prepareInDraft(draft: ProjectSnapshot, input: PrepareInDraftInput, cont
       taskId: input.task.taskId,
       taskKey: input.task.taskKey,
       action,
-      frozenRequest: { task: input.task, stamp: input.stamp, workspaceId: input.workspaceId, role: input.role },
+      frozenRequest: { task: input.task, config: input.config, stamp: input.stamp, workspaceId: input.workspaceId, role: input.role },
       claim: { actorId: input.ownerId, role: 'coordinator', taskId: input.task.taskId },
       lease: null,
       history: [],
@@ -520,10 +510,15 @@ function authorizeCoordinatorAssignment(snapshot: ProjectSnapshot, actorInput: A
 }
 
 /** Shared preparation record: plan the persisted intents, run workspace effects, bind the area. */
-export async function prepareAssignmentRecord(deps: AssignmentRecordDeps, taskId: TaskId, role: Role, actorInput: ActorContext, options: PrepareAssignmentOptions = {}): Promise<PreparedAssignmentRecord> {
+export async function prepareAssignmentRecord(deps: AssignmentRecordDeps, taskId: TaskId, role: Role, actorInput: ActorContext, options: PrepareAssignmentRecordOptions = {}): Promise<PreparedAssignmentRecord> {
   const snapshot = await deps.store.read()
   const { task, workflow } = requireTaskWorkflow(snapshot, taskId)
   const actor = authorizeCoordinatorAssignment(snapshot, actorInput, taskId)
+  const requestKey = options.request === undefined ? null : digest(options.request.requestId)
+  if (requestKey !== null && options.request !== undefined) {
+    const prior = own(snapshot.requests, requestKey)
+    if (prior && (prior.digest !== options.request.digest || prior.actorId !== options.request.actorId)) reject('request_digest_mismatch', 'requestId already belongs to different input or actor')
+  }
   const prepared = prepareContext(snapshot, task, workflow, role, options)
   const existing = own(workflow.assignments, prepared.assignmentId)
   const existingDispatch = findDispatchOperation(snapshot.operations, prepared.assignmentId, existing)
@@ -534,8 +529,8 @@ export async function prepareAssignmentRecord(deps: AssignmentRecordDeps, taskId
       const current = requireTaskWorkflow(draft, taskId)
       const admission = dispatchAdmission(draft, current.task, current.workflow, role)
       if (!admission.allowed) reject('stale_version', admission.reason ?? 'workflow does not accept this assignment')
-      return prepareInDraft(draft, {
-        task: current.task, workflow: current.workflow,
+      const plan = prepareInDraft(draft, {
+        task: current.task, workflow: current.workflow, config: draft.config,
         assignmentId: prepared.assignmentId,
         role,
         reviewerId: prepared.reviewerId,
@@ -546,14 +541,60 @@ export async function prepareAssignmentRecord(deps: AssignmentRecordDeps, taskId
         requestId: null,
         ownerId: actor.principalId,
       }, { now: deps.clock.now(), nextOperationId: () => deps.ids.next('operation'), nextEventId: () => deps.ids.next('event') })
+      // Persisting the original request identity in the intent transaction is what makes recovery
+      // deterministic: a different input can never take this key when the process stops below.
+      if (options.request !== undefined) {
+        const prior = own(draft.requests, digest(options.request.requestId))
+        if (prior && (prior.digest !== options.request.digest || prior.actorId !== options.request.actorId)) reject('request_digest_mismatch', 'requestId already belongs to different input or actor')
+        if (!prior) {
+          put(draft.requests, digest(options.request.requestId), {
+            requestId: options.request.requestId,
+            digest: options.request.digest,
+            actorId: options.request.actorId,
+            taskId: current.task.taskId,
+            operationId: plan.operation.operationId,
+            operationIds: [plan.operation.operationId, plan.workspaceOperationId],
+            pending: true,
+            result: { ok: true, data: { pending: true }, projection: null },
+          })
+        }
+      }
+      return plan
     })
   }
 
   let after = await deps.store.read()
   let assignment = own(requireTaskWorkflow(after, taskId).workflow.assignments, prepared.assignmentId)
   if (!assignment) reject('internal_error', 'prepared assignment was not persisted')
+  if (options.request !== undefined) {
+    const currentKey = digest(options.request.requestId)
+    const prior = own(after.requests, currentKey)
+    if (prior) {
+      if (prior.digest !== options.request.digest || prior.actorId !== options.request.actorId) reject('request_digest_mismatch', 'requestId already belongs to different input or actor')
+    } else {
+      const dispatch = findDispatchOperation(after.operations, prepared.assignmentId, assignment)
+      const workspaceOperation = findWorkspaceOperation(after.operations, actionId)
+      if (!dispatch || !workspaceOperation) reject('internal_error', 'persisted preparation intents are missing')
+      await deps.store.transact(after.tip, (draft) => {
+        put(draft.requests, currentKey, {
+          requestId: options.request!.requestId,
+          digest: options.request!.digest,
+          actorId: options.request!.actorId,
+          taskId,
+          operationId: dispatch.operationId,
+          operationIds: [dispatch.operationId, workspaceOperation.operationId],
+          pending: true,
+          result: { ok: true, data: { pending: true }, projection: null },
+        })
+      })
+      after = await deps.store.read()
+      assignment = own(requireTaskWorkflow(after, taskId).workflow.assignments, prepared.assignmentId)
+      if (!assignment) reject('internal_error', 'prepared assignment disappeared')
+    }
+  }
   const workspaceId = assignment.workspaceId ?? prepared.workspaceId
-  if (assignment.workspaceId === undefined) await completeAssignmentWorkspace(deps, taskId, prepared.assignmentId)
+  // Always verify a bound area through B1 before returning a runnable packet (N2).
+  await completeAssignmentWorkspace(deps, taskId, prepared.assignmentId)
   after = await deps.store.read()
   const final = requireTaskWorkflow(after, taskId)
   assignment = own(final.workflow.assignments, prepared.assignmentId)
@@ -580,7 +621,16 @@ export async function completeAssignmentWorkspace(deps: AssignmentRecordDeps, ta
   const actionId = workspaceActionId(assignment.assignmentId, workspaceId)
   const existingWorkspace = findWorkspaceOperation(snapshot.operations, actionId)
   if (!existingWorkspace) reject('internal_error', 'workspace intent is missing; prepare must persist it first')
-  if (assignment.workspaceId !== undefined) return { workspaceId: assignment.workspaceId, operationId: existingWorkspace.operationId }
+  if (assignment.workspaceId !== undefined) {
+    // A persisted id is not proof the area still exists. Verify through B1 on every runnable result;
+    // a missing/foreign area keeps the original identity and blocks instead of returning a packet.
+    const bound = await deps.workspace.verify(assignment.workspaceId, assignment.stamp!)
+    if (bound.workspaceId !== assignment.workspaceId || bound.taskId !== task.taskId || bound.taskKey !== task.taskKey || bound.role !== assignment.role) {
+      reject('workspace_conflict', 'verified workspace does not match the bound assignment')
+    }
+    if (!stampMatches(bound.stamp, assignment.stamp!, assignment.role === 'review' || assignment.role === 'acceptance')) reject('workspace_conflict', 'verified workspace is not at the assignment version')
+    return { workspaceId: assignment.workspaceId, operationId: existingWorkspace.operationId }
+  }
 
   const area: VerifiedWorkspace = await deps.workspace.ensure(action)
   if (area.workspaceId !== workspaceId || area.taskId !== task.taskId || area.taskKey !== task.taskKey || area.role !== assignment.role) {
@@ -702,7 +752,7 @@ export function planFeedbackContinuation(draft: ProjectSnapshot, command: Extrac
     return {
       assignmentId: null, operationId: null, actionId: null, role, reviewerId, sessionRef,
       waitingFor: 'continuation_unavailable', reason,
-      instructions: buildInstructions(task, workflow, role, reviewerId, sessionRef, commandStamp(draft, task), draft),
+      instructions: buildInstructions(task, workflow, role, reviewerId, sessionRef, commandStamp(draft, task), draft.config),
       feedback,
     }
   }
@@ -715,7 +765,7 @@ export function planFeedbackContinuation(draft: ProjectSnapshot, command: Extrac
   const assignmentId = assignmentIdFor(task.taskKey, role, reviewerId, stamp, workflow.assignments)
   const workspaceId = workspaceIdFor(task.taskKey, role, reviewerId, assignmentId)
   const input: PrepareInDraftInput = {
-    task, workflow, assignmentId, role, reviewerId,
+    task, workflow, config: draft.config, assignmentId, role, reviewerId,
     sessionRef: latest.sessionRef,
     workspaceId,
     evidenceLevel: latest.evidenceLevel,
@@ -734,7 +784,7 @@ export function planFeedbackContinuation(draft: ProjectSnapshot, command: Extrac
     sessionRef: plan.assignment.sessionRef,
     waitingFor: 'harness_dispatch',
     reason: null,
-    instructions: buildInstructions(task, workflow, role, reviewerId, plan.assignment.sessionRef, stamp, draft),
+    instructions: buildInstructions(task, workflow, role, reviewerId, plan.assignment.sessionRef, stamp, draft.config),
     feedback,
   }
 }
@@ -744,44 +794,82 @@ function commandStamp(snapshot: ProjectSnapshot, task: Task): VersionStamp {
   return currentStamp(task, factsFromSnapshot(snapshot, task, workflow))
 }
 
-/** Replay a saved source identity. It reads only persisted entities and allocates no identifiers. */
+interface FrozenTaskBook { task: Task; config: ProjectConfig | null }
+
+function frozenTaskBook(operation: Operation): FrozenTaskBook | null {
+  const frozen = operation.frozenRequest
+  if (frozen === null || frozen === undefined || typeof frozen !== 'object' || Array.isArray(frozen)) return null
+  const task = (frozen as Record<string, unknown>).task
+  if (task === null || task === undefined || typeof task !== 'object' || Array.isArray(task)) return null
+  const candidate = task as Record<string, unknown>
+  if (typeof candidate.taskId !== 'number' || typeof candidate.taskKey !== 'string' || typeof candidate.title !== 'string' || typeof candidate.body !== 'string') return null
+  const config = (frozen as Record<string, unknown>).config
+  return { task: task as unknown as Task, config: config !== null && config !== undefined && typeof config === 'object' && !Array.isArray(config) ? config as unknown as ProjectConfig : null }
+}
+
+function historicalInstructions(entry: Feedback, role: Role, reviewerId: string | null, sessionRef: SessionRef | null, stamp: VersionStamp | null, feedback: Feedback[], reason: string): string {
+  const lines = [
+    'historical continuation for source ' + entry.sourceRef,
+    'role: ' + role + (reviewerId === null ? '' : ' line=' + reviewerId),
+    'session: ' + (sessionRef === null ? 'unavailable' : sessionRef.harness + '/' + sessionRef.installation + '/' + sessionRef.session),
+  ]
+  if (stamp !== null) lines.push('version: task=' + stamp.taskVersion + ' requirements=' + stamp.requirementsVersion + ' feedback=' + stamp.feedbackVersion + ' design=' + (stamp.designHash ?? 'none'))
+  lines.push('task book: unavailable; this historical continuation is not dispatchable (' + reason + ')')
+  if (feedback.length > 0) {
+    lines.push('feedback (verbatim, source preserved):')
+    for (const item of feedback) lines.push('[' + item.sourceRef + ' -> ' + item.targetRole + '] ' + item.rawText)
+  }
+  return lines.join('\n')
+}
+
+/** Replay a saved source identity from frozen data only; it never reads live requirements. */
 export function replayFeedbackContinuation(snapshot: ProjectSnapshot, entry: Feedback): ContinuationPacket {
   const mapping = entry.continuation
   const workflow = own(snapshot.workflows, entry.taskKey)
-  const task = Object.values(snapshot.localTasks).find((candidate) => candidate.taskKey === entry.taskKey)
-  if (!workflow || !task) reject('invalid_config', 'feedback continuation task or workflow is missing')
+  if (!workflow) reject('invalid_config', 'feedback continuation workflow is missing')
   const selected = mapping === undefined ? relevantFeedback(workflow, entry.targetRole) : relevantFeedback(workflow, entry.targetRole, mapping.feedbackIds)
-  const stamp = commandStamp(snapshot, task)
   if (mapping === undefined) {
+    const reason = 'legacy feedback has no saved continuation'
     return {
       assignmentId: null, operationId: null, actionId: null, role: entry.targetRole, reviewerId: null, sessionRef: null,
-      waitingFor: 'continuation_unavailable', reason: 'legacy feedback has no saved continuation', feedback: selected,
-      instructions: buildInstructions(task, workflow, entry.targetRole, null, null, stamp, snapshot, selected),
+      waitingFor: 'continuation_unavailable', reason, feedback: selected,
+      instructions: historicalInstructions(entry, entry.targetRole, null, null, null, selected, reason),
     }
   }
   if (mapping.assignmentId === null) {
+    const reason = mapping.reason ?? 'continuation is not dispatchable'
     return {
       assignmentId: null, operationId: null, actionId: null, role: mapping.role, reviewerId: mapping.reviewerId, sessionRef: mapping.sessionRef,
-      waitingFor: mapping.waitingFor, reason: mapping.reason, feedback: selected,
-      instructions: buildInstructions(task, workflow, mapping.role, mapping.reviewerId, mapping.sessionRef, stamp, snapshot, selected),
+      waitingFor: mapping.waitingFor, reason, feedback: selected,
+      instructions: historicalInstructions(entry, mapping.role, mapping.reviewerId, mapping.sessionRef, null, selected, reason),
     }
   }
   const assignment = own(workflow.assignments, mapping.assignmentId)
   if (!assignment) reject('invalid_config', 'saved feedback continuation assignment is missing')
   const operation = mapping.operationId === null ? undefined : own(snapshot.operations, mapping.operationId)
   if (!operation) reject('invalid_config', 'saved feedback continuation operation is missing')
-  const assignmentStamp = assignment.stamp ?? stamp
+  const assignmentStamp = assignment.stamp ?? null
+  const sessionRef = mapping.sessionRef ?? assignment.sessionRef
+  const book = frozenTaskBook(operation)
+  if (book === null) {
+    const reason = 'frozen task book is unavailable; this historical continuation is not dispatchable'
+    return {
+      assignmentId: mapping.assignmentId, operationId: operation.operationId, actionId: mapping.actionId ?? operation.action?.actionId ?? null,
+      role: mapping.role, reviewerId: mapping.reviewerId, sessionRef, waitingFor: 'continuation_unavailable', reason, feedback: selected,
+      instructions: historicalInstructions(entry, mapping.role, mapping.reviewerId, sessionRef, assignmentStamp, selected, reason),
+    }
+  }
   return {
     assignmentId: mapping.assignmentId,
     operationId: operation.operationId,
     actionId: mapping.actionId ?? operation.action?.actionId ?? null,
     role: mapping.role,
     reviewerId: mapping.reviewerId,
-    sessionRef: mapping.sessionRef ?? assignment.sessionRef,
+    sessionRef,
     waitingFor: mapping.waitingFor,
     reason: mapping.reason,
     feedback: selected,
-    instructions: buildInstructions(task, workflow, mapping.role, mapping.reviewerId, mapping.sessionRef ?? assignment.sessionRef, assignmentStamp, snapshot, selected),
+    instructions: buildInstructions(book.task, workflow, mapping.role, mapping.reviewerId, sessionRef, assignmentStamp ?? commandStamp(snapshot, book.task), book.config, selected),
   }
 }
 

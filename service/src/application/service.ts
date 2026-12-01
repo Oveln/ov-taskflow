@@ -63,6 +63,7 @@ export function createApplication(deps: ApplicationDeps): Application {
       reviewerId: command.reviewerId,
       sessionRef: command.sessionRef,
       expectedVersion: envelope.expectedVersion,
+      request: { requestId: envelope.requestId, digest: requestDigestValue, actorId: actor.principalId },
     })
     const snapshot = await deps.store.read()
     const task = own(snapshot.localTasks, String(command.taskId))
@@ -98,7 +99,7 @@ export function createApplication(deps: ApplicationDeps): Application {
       const queried = projectQuery(draft, { kind: 'status', taskId: currentTask.taskId, cursor: null, limit: 10 }, actor)
       if (!queried.ok) throw new Error('accepted_task_projection_failed')
       const result: CommandResult = { ok: true, data: data as unknown as JsonValue, projection: queried.projection }
-      put(draft.requests, key, { requestId: envelope.requestId, digest: requestDigestValue, actorId: actor.principalId, taskId: currentTask.taskId, operationId, operationIds: [prepared.operation.operationId], result })
+      put(draft.requests, key, { requestId: envelope.requestId, digest: requestDigestValue, actorId: actor.principalId, taskId: currentTask.taskId, operationId, operationIds: [prepared.operation.operationId], pending: false, result })
       return result
     })
     return transaction.value
@@ -118,7 +119,14 @@ export function createApplication(deps: ApplicationDeps): Application {
       if (snapshot.config.backend.type !== 'local') reject('capability_missing', command.kind + ' requires an implemented authoritative backend')
       const key = digest(envelope.requestId), requestDigest = digest({ envelope, actor })
       const prior = own(snapshot.requests, key)
-      if (prior) return prior.digest === requestDigest && prior.actorId === actor.principalId ? commandResultSchema.parse(prior.result) : failure('request_digest_mismatch', 'requestId already belongs to different input or actor')
+      if (prior) {
+        if (prior.digest !== requestDigest || prior.actorId !== actor.principalId) return failure('request_digest_mismatch', 'requestId already belongs to different input or actor')
+        if (prior.pending !== true) return commandResultSchema.parse(prior.result)
+        // A pending prepare may only be completed by the exact same input/actor; the stored digest
+        // above already refused a different retry before any effect.
+        if (command.kind === 'assignment.transition' && command.action === 'prepare') return await executeAssignmentPrepare(envelope, actor, command, key, requestDigest)
+        return failure('operation_uncertain', 'request is pending completion and cannot be replayed')
+      }
       // Detect a repeat source message before opening a transaction: a read cannot advance the tip.
       if (command.kind === 'feedback') {
         const task = own(snapshot.localTasks, String(command.taskId)), workflow = task ? own(snapshot.workflows, task.taskKey) : undefined
