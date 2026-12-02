@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
 import { closeSync, openSync, readSync } from 'node:fs'
 import { lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
-import { join, resolve } from 'node:path'
+import { basename, dirname, extname, isAbsolute, join, resolve } from 'node:path'
 import type { Clock, IdSource } from '../contracts/commands.ts'
 
 export interface ProcessRef {
@@ -29,6 +29,34 @@ interface Registration {
 const owners = new Map<string, ProcessManager>()
 const pause = () => new Promise<void>(done => setTimeout(done, 10))
 export function checkTimeout(value?: number | null): number { return Number.isFinite(value) && value! > 0 ? Math.min(Math.max(Math.floor(value!), 1), 600000) : 120000 }
+/**
+ * Windows uses explicit paths as given and resolves bare commands from the checkout, then PATH.
+ * PATHEXT supplies native executable suffixes. Batch files require an explicitly configured
+ * interpreter. The job directory never participates in this search.
+ */
+export async function resolveExecutable(command: string, cwd: string, env: NodeJS.ProcessEnv = process.env): Promise<string> {
+  const isFile = async (path: string): Promise<boolean> => { try { return (await lstat(path)).isFile() } catch { return false } }
+  const missing = (detail: string): never => { throw new ProcessStartError('process_start_failed: executable not found: ' + detail, true) }
+  const isBatch = (value: string): boolean => /\.(?:bat|cmd)$/i.test(value)
+  if (isBatch(command)) throw new ProcessStartError('process_start_failed: batch files require an explicit interpreter', true)
+  if (isAbsolute(command)) return await isFile(command) ? command : missing(command)
+  if (/[\\/]/.test(command)) {
+    const candidate = resolve(cwd, command)
+    return await isFile(candidate) ? candidate : missing(candidate)
+  }
+  const names = [command]
+  const windowsEnv = (name: string): string | undefined => Object.entries(env).find(([key]) => key.toUpperCase() === name)?.[1]
+  const extensions = (windowsEnv('PATHEXT') ?? '.EXE;.COM').split(';').map(value => value.trim()).filter(value => /^\.[a-z0-9]+$/i.test(value) && !isBatch(value))
+  if (!extname(command)) names.push(...extensions.map(extension => command + extension))
+  const directories = (windowsEnv('PATH') ?? '').split(';').map(value => value.trim().replace(/^"(.*)"$/, '$1')).filter(Boolean)
+  for (const directory of [cwd, ...directories]) {
+    for (const name of names) {
+      const candidate = resolve(cwd, directory, name)
+      if (await isFile(candidate)) return candidate
+    }
+  }
+  return missing(command)
+}
 function equal(a: ProcessRef, b: ProcessRef): boolean { return ['hostInstance', 'pid', 'startMarker', 'nonce', 'ownedJob'].every(key => a[key as keyof ProcessRef] === b[key as keyof ProcessRef]) }
 function boundedOutput(path: string): string {
   const fd = openSync(path, 'r')
@@ -66,15 +94,22 @@ export class ProcessManager {
   async start(input: readonly string[], cwd: string, options: ProcessOptions = {}): Promise<OwnedProcess> {
     const argv = Object.freeze([...input])
     if (!argv.length || argv.some(value => typeof value !== 'string' || value.includes('\0')) || !argv[0]) throw new Error('invalid_check_argv')
-    const root = resolve(this.deps.root)
-    await mkdir(root, { recursive: true, mode: 0o700 })
+    const windows = process.platform === 'win32'
+    const childEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(GIT_|DSH_|TASKFLOW_|OV_TASKFLOW_)/i.test(key)))
+    // Bind the real executable before any process file exists; a missing program is a definite 127,
+    // never an unproven effect. A same-named file elsewhere (job area, decoy PATH entry) cannot win.
+    const executable = windows ? await resolveExecutable(argv[0], cwd, childEnv) : undefined
+    const requestedRoot = resolve(this.deps.root)
+    await mkdir(requestedRoot, { recursive: true, mode: 0o700 })
+    // System temporary-directory parents can be aliases (macOS /var -> /private/var).
+    // Resolve the parent while still rejecting a redirected process directory itself.
+    const root = join(await realpath(dirname(requestedRoot)), basename(requestedRoot))
     if ((await lstat(root)).isSymbolicLink() || resolve(await realpath(root)) !== root) throw new Error('process_area_redirected')
     const directory = await mkdtemp(join(root, 'job-'))
     const nonce = this.deps.ids.next('process-nonce'), ownedJob = this.deps.ids.next('owned-job')
     const control = join(directory, 'stop'), ready = join(directory, 'ready.json'), receipt = join(directory, 'result.json'), output = join(directory, 'output')
-    const config = { argv, cwd, nonce, hostInstance: this.hostInstance, ownedJob, timeoutMs: checkTimeout(options.timeoutMs), control, ready, receipt, output, startedAt: this.deps.clock.now() }
+    const config = { argv, cwd, ...(executable === undefined ? {} : { executable }), nonce, hostInstance: this.hostInstance, ownedJob, timeoutMs: checkTimeout(options.timeoutMs), control, ready, receipt, output, startedAt: this.deps.clock.now() }
     await writeFile(join(directory, 'config.json'), JSON.stringify(config), { mode: 0o600 })
-    const windows = process.platform === 'win32'
     const script = join(directory, windows ? 'supervisor.ps1' : 'supervisor.cjs')
     await writeFile(script, windows ? windowsSupervisor : posixSupervisor, { mode: 0o600 })
     const fd = openSync(output, 'wx', 0o600)
@@ -83,7 +118,7 @@ export class ProcessManager {
       // No pipes, shell expansion, caller-selected process group, or PID-only termination.
       // The supervisor must not pin the checkout as its own cwd: an external cleanup/replacement
       // of a finished worktree would then be impossible (Windows EBUSY even after the check exits).
-      child = spawn(windows ? 'powershell.exe' : process.execPath, windows ? ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script, join(directory, 'config.json')] : [script, join(directory, 'config.json')], { cwd: directory, shell: false, detached: !windows, windowsHide: true, stdio: ['ignore', fd, fd], env: Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(GIT_|DSH_|TASKFLOW_|OV_TASKFLOW_)/i.test(key))) })
+      child = spawn(windows ? 'powershell.exe' : process.execPath, windows ? ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script, join(directory, 'config.json')] : [script, join(directory, 'config.json')], { cwd: directory, shell: false, detached: !windows, windowsHide: true, stdio: ['ignore', fd, fd], env: childEnv })
     } finally { closeSync(fd) }
     let closed = false, spawnError: Error | undefined
     const closing = new Promise<void>(done => { child.once('error', error => { spawnError = error }); child.once('close', () => { closed = true; done() }) })
@@ -187,7 +222,8 @@ public sealed class OwnedCheckJob : IDisposable {
     foreach(char x in s) { if(x=='\\') { n++; continue; } if(x=='"') { b.Append('\\',n*2+1); b.Append(x); } else { b.Append('\\',n); b.Append(x); } n=0; }
     b.Append('\\',n*2); b.Append('"'); return b.ToString();
   }
-  public OwnedCheckJob(string[] argv,string cwd) {
+  public OwnedCheckJob(string[] argv,string executable,string cwd) {
+    if(string.IsNullOrEmpty(executable)) throw new Win32Exception(87);
     job=CreateJobObject(IntPtr.Zero,null); if(job==IntPtr.Zero) throw new Win32Exception();
     var limits=new EXTENDED_LIMIT(); limits.basic.flags=0x2000;
     int size=Marshal.SizeOf(limits); IntPtr data=Marshal.AllocHGlobal(size);
@@ -196,7 +232,7 @@ public sealed class OwnedCheckJob : IDisposable {
     var args=new StringBuilder(); foreach(string s in argv) { if(args.Length>0) args.Append(' '); args.Append(Quote(s)); }
     var si=new STARTUPINFO(); si.cb=(uint)Marshal.SizeOf(si); si.flags=0x100; si.stdin=GetStdHandle(-10); si.stdout=GetStdHandle(-11); si.stderr=GetStdHandle(-12);
     PROCESS_INFORMATION pi;
-    if(!CreateProcess(null,args,IntPtr.Zero,IntPtr.Zero,true,0x08000004,IntPtr.Zero,cwd,ref si,out pi)) { Dispose(); throw new Win32Exception(); }
+    if(!CreateProcess(executable,args,IntPtr.Zero,IntPtr.Zero,true,0x08000004,IntPtr.Zero,cwd,ref si,out pi)) { Dispose(); throw new Win32Exception(); }
     process=pi.process;
     try {
       if(!AssignProcessToJobObject(job,process)) { TerminateProcess(process,127); throw new Win32Exception(); }
@@ -217,7 +253,7 @@ public sealed class OwnedCheckJob : IDisposable {
 '@
 $job = $null
 try {
-  $job = [OwnedCheckJob]::new([string[]]$c.argv, [string]$c.cwd)
+  $job = [OwnedCheckJob]::new([string[]]$c.argv, [string]$c.executable, [string]$c.cwd)
   @{nonce=$c.nonce;pid=$job.Pid;startMarker=$job.StartMarker} | ConvertTo-Json -Compress | Set-Content -LiteralPath $c.ready -Encoding UTF8
   $watch = [System.Diagnostics.Stopwatch]::StartNew()
   $exitCode = 1

@@ -183,9 +183,12 @@ export class CheckRunner implements OperationExecutor {
         })
         outcome = { ...outcome, stale, state: stale && outcome.state === 'passed' ? 'error' : outcome.state }
         outcomes.push(outcome)
+        // An unproven child process can still be active. Keep later attempts pending so they
+        // cannot start another effect until the original batch has been reconciled.
+        if (outcome.state === 'unknown' || stale) break
       }
-      const failed = outcomes.find(o => o.state !== 'passed')
-      return { ...(failed ?? outcomes[0]!), output: outcomes.map(o => o.output).join('\n').slice(0, 64000), stale: outcomes.some(o => o.stale) }
+      const decisive = outcomes.find(o => o.state === 'unknown' || o.stale) ?? outcomes.find(o => o.state !== 'passed') ?? outcomes[0]!
+      return { ...decisive, output: outcomes.map(o => o.output).join('\n').slice(0, 64000), stale: outcomes.some(o => o.stale) }
     } finally { this.executing.delete(key) }
   }
   private async executeAttempt(action: CheckAction, definition: CheckDefinition, signal?: AbortSignal): Promise<CheckOutcome> {

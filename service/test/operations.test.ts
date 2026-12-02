@@ -4,15 +4,17 @@ import assert from 'node:assert/strict'
 import { writeFileSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { OperationJournal } from '../src/engine/operations.ts'
+import { OperationJournal, supersedeStalePlanned } from '../src/engine/operations.ts'
 import { decide } from '../src/domain/decisions.ts'
 import { BusinessError } from '../src/domain/review.ts'
 import type { ApplicationDeps, CommandEnvelope } from '../src/contracts/commands.ts'
 import type { ExternalOutcome, Operation } from '../src/contracts/model.ts'
+import { operationSchema } from '../src/contracts/model.ts'
+import { digest } from '../src/domain/review.ts'
 import { createApplication } from '../src/application/service.ts'
 import { GitProjectStore, initializeProject } from '../src/infrastructure/git/store.ts'
 import { locateRepository } from '../src/infrastructure/git/repository.ts'
-import { repoFixture, unwrap } from './helpers.ts'
+import { repoFixture, scenario, unwrap } from './helpers.ts'
 import { actor, config, createEnvelope } from './local-fixture.ts'
 import { startFileProcess, waitForFile } from './process-fixture.ts'
 
@@ -537,4 +539,29 @@ test('claim_cas_after_config_change_supersedes_unstarted_instead_of_creating_unc
   assert.equal((await journal.get(op.operationId)).state, 'failed')
   assert.equal((await journal.get(op.operationId)).attempts, 0)
   assert.equal(inspections, 0); assert.equal(effects, 0)
+})
+
+test('supersede_stale_planned_keeps_uncertain_history_blocking', () => {
+  const f = scenario()
+  const w = f.snapshot.workflows['task-1']!
+  const stale = { ...w.stamp, feedbackVersion: w.stamp.feedbackVersion + 100 }
+  const target = { kind: 'task' as const, nativeRef: f.task.backendRef, branchRef: null }
+  const action = { actionId: 'stale-check', kind: 'run_checks' as const, stamp: stale, payload: { taskId: 1, planId: 'checks', checkId: 'test' } }
+  const base = { taskId: 1, taskKey: 'task-1', action, stamp: stale, target, owner: f.lead.principalId, createdAt: f.task.createdAt, updatedAt: f.task.updatedAt }
+  f.snapshot.operations.clean = operationSchema.parse({ ...base, operationId: 'clean', requestDigest: digest('clean'), state: 'planned', attempts: 0, receipt: null, history: [] })
+  f.snapshot.operations.unknown = operationSchema.parse({
+    ...base,
+    operationId: 'unknown',
+    requestDigest: digest('unknown'),
+    state: 'planned',
+    attempts: 0,
+    receipt: null,
+    history: [{ outcome: { status: 'uncertain', evidence: { source: 'host', detail: 'inspection inconclusive; no effect proved', evidenceLevel: 'operator-attested', observedAt: f.task.createdAt } }, stale: false, recordedAt: f.task.createdAt }],
+  })
+  supersedeStalePlanned(f.snapshot, 1, { now: () => '2026-11-30T00:02:00Z' })
+  assert.equal(f.snapshot.operations.clean!.state, 'failed')
+  assert.match(String(f.snapshot.operations.clean!.receipt?.evidence.detail), /superseded before execution/)
+  assert.equal(f.snapshot.operations.unknown!.state, 'planned', 'inconclusive history is not a no-effect proof')
+  assert.equal(f.snapshot.operations.unknown!.receipt, null)
+  assert.equal(f.snapshot.operations.unknown!.history?.length, 1)
 })

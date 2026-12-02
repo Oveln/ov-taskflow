@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process'
-import { closeSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, writeFileSync, existsSync, watch } from 'node:fs'
+import { closeSync, mkdtempSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, existsSync, watch } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -35,6 +35,13 @@ export function startFileProcess(executable: string, argv: string[], cwd: string
     })
   })
   return { child, result }
+}
+
+// A watcher can see a file as soon as open creates it, before writeFileSync writes its bytes.
+export function publishBarrier(path: string, text: string): void {
+  const temporary = path + '.' + process.pid + '.tmp'
+  writeFileSync(temporary, text, { flag: 'wx', mode: 0o600 })
+  renameSync(temporary, path)
 }
 
 export async function waitForFile(path: string): Promise<void> {

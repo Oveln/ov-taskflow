@@ -1,10 +1,10 @@
 import test from 'node:test'
 import type { TestContext } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, readFileSync, readdirSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, readFileSync, readdirSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { ProcessManager, inspectProcess, stopOwnedProcessTree, checkTimeout } from '../src/infrastructure/processes.ts'
+import { ProcessManager, inspectProcess, stopOwnedProcessTree, checkTimeout, resolveExecutable } from '../src/infrastructure/processes.ts'
 import type { ProcessRef } from '../src/infrastructure/processes.ts'
 import { waitForFile } from './process-fixture.ts'
 
@@ -37,6 +37,38 @@ test('timeout_defaults_and_maximum_are_fixed', () => {
   assert.equal(checkTimeout(undefined), 120000)
   assert.equal(checkTimeout(900000), 600000)
   assert.equal(checkTimeout(15), 15)
+})
+
+test('process_area_allows_a_parent_alias_and_rejects_a_redirected_leaf', async t => {
+  const f = fixture(t)
+  const alias = f.root + '-alias'
+  symlinkSync(realpathSync(f.root), alias, process.platform === 'win32' ? 'junction' : 'dir')
+  t.after(() => rmSync(alias, { recursive: true, force: true }))
+  const manager = new ProcessManager({ ...f.deps, root: join(alias, 'jobs') })
+  t.after(() => manager.dispose())
+  const child = await manager.start([process.execPath, '-e', "process.stdout.write('alias works')"], f.root)
+  assert.equal((await child.result).output, 'alias works')
+  const redirected = new ProcessManager({ ...f.deps, root: alias })
+  t.after(() => redirected.dispose())
+  await assert.rejects(() => redirected.start([process.execPath, '-e', ''], f.root), /process_area_redirected/)
+})
+
+test('windows_executable_resolution_binds_checkout_before_job_and_path', { skip: process.platform !== 'win32' }, async t => {
+  const root = mkdtempSync(join(tmpdir(), 'taskflow-resolve-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const checkout = join(root, 'checkout'), job = join(root, 'job'), pathDirectory = join(root, 'path')
+  for (const directory of [checkout, job, pathDirectory]) mkdirSync(directory)
+  writeFileSync(join(checkout, 'taskflow-helper.exe'), 'checkout helper')
+  writeFileSync(join(job, 'taskflow-helper.exe'), 'same-named job decoy')
+  writeFileSync(join(pathDirectory, 'taskflow-helper.exe'), 'same-named PATH decoy')
+  const env = { ...process.env, PATH: pathDirectory + ';' + (process.env.PATH ?? ''), PATHEXT: '.COM;.EXE;.BAT;.CMD' }
+  const same = (actual: string, expected: string) => assert.equal(actual.toLowerCase(), expected.toLowerCase())
+  // A bare name is bound in the delivery checkout's resolution environment, never the job area.
+  same(await resolveExecutable('taskflow-helper.exe', checkout, env), join(checkout, 'taskflow-helper.exe'))
+  same(await resolveExecutable('taskflow-helper', checkout, env), join(checkout, 'taskflow-helper.exe'))
+  same(await resolveExecutable('.\\taskflow-helper.exe', checkout, env), join(checkout, 'taskflow-helper.exe'))
+  same(await resolveExecutable(join(checkout, 'taskflow-helper.exe'), job, env), join(checkout, 'taskflow-helper.exe'))
+  await assert.rejects(() => resolveExecutable('taskflow-missing-helper-xyz', checkout, env), /executable not found/)
 })
 
 test('owned_process_records_exit_and_bounded_output', async t => {
@@ -97,7 +129,7 @@ for (const mode of ['stop', 'timeout', 'cancel'] as const) {
   test((process.platform === 'win32' ? 'windows_job_' : 'posix_group_') + mode + '_stops_descendants', async t => {
     const f = fixture(t), ready = join(f.root, mode + '.ready')
     const grandchild = "setInterval(() => {}, 1000)"
-    const script = "const {spawn}=require('node:child_process');const fs=require('node:fs');const c=spawn(process.execPath,['-e'," + JSON.stringify(grandchild) + "],{stdio:'ignore'});fs.writeFileSync(" + JSON.stringify(ready) + ",String(c.pid));setInterval(()=>{},1000)"
+    const script = "const {spawn}=require('node:child_process');const fs=require('node:fs');const c=spawn(process.execPath,['-e'," + JSON.stringify(grandchild) + "],{stdio:'ignore'});const ready=" + JSON.stringify(ready) + ";fs.writeFileSync(ready+'.tmp',String(c.pid));fs.renameSync(ready+'.tmp',ready);setInterval(()=>{},1000)"
     const controller = new AbortController()
     const child = await f.manager.start([process.execPath, '-e', script], f.root, { timeoutMs: mode === 'timeout' ? 1200 : 10000, signal: controller.signal })
     // Register before awaiting the barrier so failures always clean this owned tree.
@@ -116,7 +148,7 @@ for (const mode of ['stop', 'timeout', 'cancel'] as const) {
 
 test('normal_parent_exit_also_cleans_owned_descendants', async t => {
   const f = fixture(t), ready = join(f.root, 'normal.ready')
-  const child = await f.start("const {spawn}=require('node:child_process');const c=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'});require('node:fs').writeFileSync(" + JSON.stringify(ready) + ",String(c.pid));c.unref()")
+  const child = await f.start("const {spawn}=require('node:child_process');const fs=require('node:fs');const c=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'});const ready=" + JSON.stringify(ready) + ";fs.writeFileSync(ready+'.tmp',String(c.pid));fs.renameSync(ready+'.tmp',ready);c.unref()")
   await waitForFile(ready)
   const descendant = Number(readFileSync(ready, 'utf8'))
   assert.equal((await child.result).exitCode, 0)

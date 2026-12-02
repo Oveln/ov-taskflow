@@ -45,6 +45,10 @@ function outcomeIdentity(outcome: ExternalOutcome): string {
 }
 export function requestDigest(envelope: CommandEnvelope, actor: ActorContext): string { return digest({ envelope, actor }) }
 const unstarted = (op: Operation): boolean => op.state === 'planned' && op.attempts === 0
+/** Provable zero-effect state: never claimed, no receipt, and no inconclusive inspection history. */
+export function noEffectProven(op: Operation): boolean {
+  return op.state === 'planned' && op.attempts === 0 && op.receipt === null && op.lease == null && (op.history ?? []).every(entry => entry.outcome.status !== 'uncertain' && entry.outcome.status !== 'pending')
+}
 /** A planned check intent whose frozen plan was explicitly superseded has no effect to run. */
 function supersededCheckPlan(draft: ProjectSnapshot, op: Operation): boolean {
   if (op.action?.kind !== 'run_checks') return false
@@ -61,8 +65,9 @@ function terminalizeUnstarted(op: Operation, receipt: ExternalOutcome, stale: bo
 /** Safe only for an intent that has never been claimed; never releases an uncertain effect. */
 export function supersedeStalePlanned(draft: ProjectSnapshot, taskId: number, clock: Clock): void {
   for (const op of Object.values(draft.operations)) {
-    if (!unstarted(op) || operationTask(draft, op)?.taskId !== taskId) continue
+    if (!noEffectProven(op) || operationTask(draft, op)?.taskId !== taskId) continue
     // A stale stamp or an explicitly superseded plan both mean the unstarted intent must not run.
+    // Inconclusive inspection history is never a no-effect proof: leave it blocking.
     if (operationStampIsCurrent(draft, op) && !supersededCheckPlan(draft, op)) continue
     const now = clock.now()
     terminalizeUnstarted(op, noEffectReceipt(now, 'superseded before execution; no effect attempted'), true, now)
@@ -158,14 +163,14 @@ export class OperationJournal {
   private evidence(status: ExternalOutcome['status'], detail: string): ExternalOutcome { return { status, evidence: { source: 'operator', detail, evidenceLevel: 'operator-attested', observedAt: this.deps.clock.now() } } }
   async supersedeStalePlanned(taskId: number): Promise<void> {
     const before = await this.deps.store.read()
-    if (!Object.values(before.operations).some(op => unstarted(op) && operationTask(before, op)?.taskId === taskId && !operationStampIsCurrent(before, op))) return
+    if (!Object.values(before.operations).some(op => noEffectProven(op) && operationTask(before, op)?.taskId === taskId && !operationStampIsCurrent(before, op))) return
     await this.deps.store.transact(before.tip, draft => supersedeStalePlanned(draft, taskId, this.deps.clock))
   }
   async runOperation(id: string, executor: OperationExecutor, signal?: AbortSignal): Promise<ExternalOutcome> {
     const before = await this.deps.store.read(), op = own(before.operations, id)
     if (!op) reject('not_found', 'operation not found')
     if (op.state === 'confirmed' || op.state === 'failed') { if (!op.receipt) reject('invalid_config', 'terminal operation has no receipt'); return op.receipt }
-    if (!unstarted(op) || op.receipt !== null) return this.reconcileOperation(id, executor)
+    if (!noEffectProven(op)) return this.reconcileOperation(id, executor)
     let claim: { kind: 'terminal'; outcome: ExternalOutcome } | { kind: 'inspect' } | { kind: 'execute'; op: Operation }
     try {
       claim = (await this.deps.store.transact(before.tip, draft => {
@@ -175,7 +180,7 @@ export class OperationJournal {
           if (!current.receipt) reject('invalid_config', 'terminal operation has no receipt')
           return { kind: 'terminal' as const, outcome: current.receipt }
         }
-        if (!unstarted(current) || current.receipt !== null) return { kind: 'inspect' as const }
+        if (!noEffectProven(current)) return { kind: 'inspect' as const }
         const now = this.deps.clock.now()
         if (!operationStampIsCurrent(draft, current) || signal?.aborted) {
           const stale = !operationStampIsCurrent(draft, current)

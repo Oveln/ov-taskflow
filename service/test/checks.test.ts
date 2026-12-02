@@ -1,8 +1,9 @@
 import test from 'node:test'
 import type { TestContext } from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
+import { createAdvance } from '../src/engine/advance.ts'
 import { CheckRunner } from '../src/infrastructure/checks.ts'
 import type { CheckAction, CheckOutcome } from '../src/infrastructure/checks.ts'
 import { createApplication } from '../src/application/service.ts'
@@ -13,12 +14,13 @@ import { applicationFixture, scenario, unwrap } from './helpers.ts'
 import { OperationJournal } from '../src/engine/operations.ts'
 
 type CheckContext = { head: string; commonDir: string }
-async function fixture(t: TestContext, code: string | ((root: string, context: CheckContext) => string) = "process.stdout.write(require('node:fs').readFileSync('payload.txt','utf8'))", timeoutMs: number | null = null) {
+async function fixture(t: TestContext, code: string | ((root: string, context: CheckContext) => string) = "process.stdout.write(require('node:fs').readFileSync('payload.txt','utf8'))", timeoutMs: number | null = null, beforeCommit?: (root: string) => void) {
   let runner: CheckRunner | undefined
   t.after(async () => { await runner?.dispose() })
   const f = await applicationFixture(t, { designRequired: false })
   f.repo.git(['checkout', '-b', 'delivery-branch'])
   f.repo.write('payload.txt', 'exact LF bytes\nsecond line\n')
+  beforeCommit?.(f.repo.root)
   const head = f.repo.commit('delivery bytes')
   const snapshot = await f.store.read()
   let action!: CheckAction
@@ -30,7 +32,8 @@ async function fixture(t: TestContext, code: string | ((root: string, context: C
     const reviewed = scenario({ policy: draft.config.workflow, task, stamp: w.stamp }).facts.workflow
     w.assignments = reviewed.assignments; w.reviews = reviewed.reviews; w.deliveries['delivery-1']!.assignmentId = 'implement'
     for (const review of Object.values(w.reviews)) review.revisionId = 'delivery-1'
-    w.checkPlans.plan = { planId: 'plan', taskKey: task.taskKey, revisionId: 'delivery-1', stamp: w.stamp, policyDigest: digest(draft.config.workflow), digest: digest(draft.config.workflow.checks), checks: [{ ...draft.config.workflow.checks[0]!, required: true, timeoutMs }], createdAt: f.now }
+    const configured = draft.config.workflow.checks[0]!
+    w.checkPlans.plan = { planId: 'plan', taskKey: task.taskKey, revisionId: 'delivery-1', stamp: w.stamp, policyDigest: digest(draft.config.workflow), digest: digest(draft.config.workflow.checks), checks: [{ ...configured, required: true, timeoutMs }], createdAt: f.now }
     action = { actionId: 'run-node-1', kind: 'run_checks', stamp: { ...w.stamp }, payload: { taskId: 1, planId: 'plan', checkId: 'node' } }
     draft.operations.check = { operationId: 'check', requestDigest: digest(action), taskId: 1, taskKey: task.taskKey, action, stamp: { ...w.stamp }, target: { kind: 'task', nativeRef: task.backendRef, branchRef: null }, state: 'in_flight', attempts: 1, receipt: null, owner: f.lead.principalId, createdAt: f.now, updatedAt: f.now, frozenRequest: { config: draft.config, task, feedback: w.feedback, checkPlan: w.checkPlans.plan! } }
   })
@@ -119,9 +122,10 @@ test('failed_start_is_127_and_same_attempt_is_not_resent', async t => {
   const f = await fixture(t), s = await f.store.read()
   await f.store.transact(s.tip, draft => {
     const argv = ['no-such-taskflow-executable-777']
-    draft.config.workflow.checks[0]!.argv = argv
     const w = draft.workflows[draft.localTasks['1']!.taskKey]!, plan = w.checkPlans.plan!
-    plan.checks[0]!.argv = argv; plan.digest = digest(draft.config.workflow.checks); plan.policyDigest = digest(draft.config.workflow)
+    const configured = draft.config.workflow.checks[0]!, frozen = plan.checks[0]!
+    configured.argv = argv
+    frozen.argv = argv; plan.digest = digest(draft.config.workflow.checks); plan.policyDigest = digest(draft.config.workflow)
     w.stamp.configRevision = draft.project.configRevision + 1
     f.action.stamp = { ...w.stamp }; plan.stamp = { ...w.stamp }; w.deliveries['delivery-1']!.stamp = { ...w.stamp }
     draft.operations.check!.stamp = { ...w.stamp }; draft.operations.check!.action = structuredClone(f.action)
@@ -333,3 +337,145 @@ for (const mode of ['replaced_worktree', 'changed_owner', 'missing_owner'] as co
   })
 }
 
+test('batch_stops_at_unknown_and_preserves_it_after_an_ordinary_failure', async t => {
+  const f = await fixture(t, 'process.exit(4)')
+  const snapshot = await f.store.read()
+  await f.store.transact(snapshot.tip, draft => {
+    const task = draft.localTasks['1']!, w = draft.workflows[task.taskKey]!, plan = w.checkPlans.plan!
+    draft.config.workflow.checks.push(
+      { id: 'unknown', source: 'local', argv: [process.execPath, '-e', removeOwnerCode] },
+      { id: 'unstarted', source: 'local', argv: [process.execPath, '-e', 'process.exit(9)'] },
+    )
+    w.stamp.configRevision = draft.project.configRevision + 1
+    plan.stamp = { ...w.stamp }; w.deliveries['delivery-1']!.stamp = { ...w.stamp }
+    plan.checks = draft.config.workflow.checks.map(check => ({ ...check, required: true, timeoutMs: null }))
+    plan.policyDigest = digest(draft.config.workflow); plan.digest = digest(draft.config.workflow.checks)
+    f.action.stamp = { ...w.stamp }; f.action.payload.checkId = null
+    const operation = draft.operations.check!
+    operation.stamp = { ...w.stamp }; operation.action = structuredClone(f.action)
+    operation.frozenRequest = { config: draft.config, task, feedback: w.feedback, checkPlan: plan }
+  })
+  let startedCheckouts = 0
+  const runner = new CheckRunner({ ...f.deps, git: async (cwd, argv, options) => {
+    if (argv.includes('worktree') && argv.includes('add')) startedCheckouts++
+    return git(cwd, argv, options)
+  } })
+  t.after(() => runner.dispose())
+  const result = await runner.runCheck(f.action)
+  assert.equal(result.state, 'unknown')
+  assert.equal(result.exitCode, null)
+  assert.equal(startedCheckouts, 2)
+  const attempts = Object.fromEntries(Object.values((await f.workflow()).checkAttempts).map(attempt => [attempt.checkId, attempt]))
+  assert.equal(attempts.node?.exitCode, 4)
+  assert.equal(attempts.unknown?.state, 'pending')
+  assert.equal(attempts.unstarted?.state, 'pending')
+  const journal = new OperationJournal({ ...f.deps, actor: f.lead })
+  assert.equal((await journal.reconcileOperation('check', runner)).status, 'uncertain')
+  assert.equal((await journal.get('check')).state, 'uncertain')
+})
+
+test('unknown_inspection_history_keeps_blocking_a_new_plan_run', async t => {
+  const f = await fixture(t)
+  // A second, equally bound current plan makes the new check.run legal on its face.
+  const seeded = await f.store.read()
+  await f.store.transact(seeded.tip, draft => {
+    const task = draft.localTasks['1']!, w = draft.workflows[task.taskKey]!
+    w.checkPlans['plan-new'] = { ...structuredClone(w.checkPlans.plan!), planId: 'plan-new', createdAt: new Date(Date.parse(f.now) + 1000).toISOString() }
+    // A4-M7 recovery state: a planned, never-claimed operation with no receipt.
+    const op = draft.operations.check!
+    op.state = 'planned'; op.attempts = 0; op.lease = null; op.receipt = null
+  })
+  // Real journal inspection records the inconclusive observation without inventing an attempt.
+  const journal = new OperationJournal({ ...f.deps, actor: f.lead })
+  await journal.reconcileOperation('check', f.runner)
+  const before = (await f.store.read()).operations.check!
+  assert.equal(before.state, 'planned')
+  assert.equal(before.attempts, 0)
+  assert.equal(before.receipt, null)
+  assert.equal(before.history?.at(-1)?.outcome.status, 'uncertain')
+  const app = createApplication({ ...f.deps, workspace: f.workspace, executor: f.runner, backends: { get: () => { throw new Error('unused') } } })
+  const baseline = Object.keys((await f.store.read()).operations).length
+  const envelope = { schemaVersion: 1 as const, requestId: 'new-plan-with-unknown', expectedVersion: f.action.stamp, command: { kind: 'check.run' as const, taskId: 1, revisionId: 'delivery-1', planId: 'plan-new', checkId: 'node', attemptId: null } }
+  const rejected = await app.execute(envelope, f.lead)
+  assert.equal(rejected.ok, false)
+  if (!rejected.ok) assert.equal(rejected.error.code, 'operation_uncertain')
+  const after = await f.store.read(), op = after.operations.check!
+  assert.equal(op.state, 'planned', 'the unknown intent keeps blocking; metadata supersession is not recovery')
+  assert.equal(op.history?.filter(entry => entry.outcome.status === 'failed').length, 0)
+  assert.equal(Object.keys(after.operations).length, baseline, 'no new operation is admitted behind the old unknown')
+  assert.equal(after.workflows[op.taskKey!]!.checkPlans['plan-new']!.supersededAt ?? null, null, 'no plan is superseded when admission is refused')
+  assert.equal(Object.keys((await f.workflow()).checkAttempts).length, 0, 'no new execution is admitted')
+})
+
+test('in_flight_check_blocks_a_different_plan_and_finishes_normally', async t => {
+  const f = await fixture(t, root => "const fs=require('node:fs');setInterval(()=>{if(fs.existsSync(" + JSON.stringify(join(root, 'release-barrier')) + "))process.exit(0)},20)")
+  const seeded = await f.store.read()
+  await f.store.transact(seeded.tip, draft => {
+    const task = draft.localTasks['1']!, w = draft.workflows[task.taskKey]!
+    w.checkPlans['plan-old'] = { ...structuredClone(w.checkPlans.plan!), planId: 'plan-old', createdAt: new Date(Date.parse(f.now) - 1000).toISOString() }
+  })
+  const run = f.runner.runCheck(f.action)
+  for (let i = 0; i < 1000 && !f.runner.processRefs().length; i++) await new Promise(resolve => setTimeout(resolve, 10))
+  assert.ok(f.runner.processRefs().length, 'the original owned check is running')
+  const baseline = Object.keys((await f.store.read()).operations).length
+  const app = createApplication({ ...f.deps, workspace: f.workspace, executor: f.runner, backends: { get: () => { throw new Error('unused') } } })
+  const envelope = { schemaVersion: 1 as const, requestId: 'different-plan-while-in-flight', expectedVersion: f.action.stamp, command: { kind: 'check.run' as const, taskId: 1, revisionId: 'delivery-1', planId: 'plan-old', checkId: 'node', attemptId: null } }
+  const rejected = await app.execute(envelope, f.lead)
+  assert.equal(rejected.ok, false)
+  if (!rejected.ok) assert.equal(rejected.error.code, 'operation_uncertain')
+  const during = await f.store.read(), workflow = during.workflows['task-1']!
+  assert.equal(Object.keys(during.operations).length, baseline, 'no new action is stored behind the refused request')
+  assert.equal(workflow.checkPlans.plan!.supersededAt ?? null, null, 'the running plan is not superseded')
+  assert.equal(workflow.checkPlans['plan-old']!.supersededAt ?? null, null)
+  assert.equal(Object.values(workflow.checkAttempts).filter(attempt => attempt.planId === 'plan-old').length, 0, 'the refused request starts no attempt')
+  assert.equal(Object.values(workflow.checkAttempts).filter(attempt => attempt.planId === 'plan').length, 1, 'only the original owned attempt exists')
+  writeFileSync(join(f.repo.root, 'release-barrier'), 'complete')
+  const result = await run
+  assert.equal(result.exitCode, 0)
+  assert.equal(result.state, 'passed')
+  const attempts = Object.values((await f.workflow()).checkAttempts).filter(attempt => attempt.planId === 'plan')
+  assert.equal(attempts.at(-1)!.state, 'passed')
+  assert.equal(attempts.at(-1)!.exitCode, 0)
+  const journal = new OperationJournal({ ...f.deps, actor: f.lead })
+  await journal.reconcileOperation('check', f.runner)
+  const operation = (await f.store.read()).operations.check!
+  assert.equal(operation.state, 'confirmed', 'the original run records its real result instead of going uncertain')
+  assert.equal(operation.receipt?.status, 'confirmed')
+  const progress = await createAdvance({ ...f.deps, workspace: f.workspace, executor: f.runner, backends: { get: () => { throw new Error('unused') } } })(1, f.lead)
+  assert.notEqual(progress.waitingFor, 'operation_uncertain')
+  assert.equal(progress.blockers.some(blocker => blocker.code === 'uncertain_operation'), false)
+})
+
+test('windows_checkout_only_helper_runs_by_bare_name', { skip: process.platform !== 'win32' }, async t => {
+  const system32 = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32')
+  const f = await fixture(t, 'process.exit(0)', null, root => { copyFileSync(join(system32, 'whoami.exe'), join(root, 'taskflow-check-helper.exe')) })
+  const before = await f.store.read()
+  await f.store.transact(before.tip, draft => {
+    const argv = ['taskflow-check-helper.exe']
+    const task = draft.localTasks['1']!, w = draft.workflows[task.taskKey]!, plan = w.checkPlans.plan!
+    const configured = draft.config.workflow.checks[0]!, frozen = plan.checks[0]!
+    assert.ok(configured.source === 'local' && frozen.source === 'local')
+    configured.argv = argv
+    frozen.argv = argv
+    plan.digest = digest(draft.config.workflow.checks); plan.policyDigest = digest(draft.config.workflow)
+    w.stamp.configRevision = draft.project.configRevision + 1
+    f.action.stamp = { ...w.stamp }; plan.stamp = { ...w.stamp }; w.deliveries['delivery-1']!.stamp = { ...w.stamp }
+    draft.operations.check!.stamp = { ...w.stamp }; draft.operations.check!.action = structuredClone(f.action)
+    draft.operations.check!.frozenRequest = { config: draft.config, task, feedback: w.feedback, checkPlan: plan }
+  })
+  // Decoys on the manager area and on PATH must never be selected; the bare name resolves in the
+  // checkout, which is where the frozen executable actually is.
+  const checksRoot = join(f.deps.repository.commonDir, 'ov-taskflow', 'checks')
+  mkdirSync(join(checksRoot, 'processes'), { recursive: true })
+  copyFileSync(join(system32, 'where.exe'), join(checksRoot, 'processes', 'taskflow-check-helper.exe'))
+  const decoyDirectory = join(f.repo.root, '.executable-decoys')
+  mkdirSync(decoyDirectory, { recursive: true })
+  copyFileSync(join(system32, 'where.exe'), join(decoyDirectory, 'taskflow-check-helper.exe'))
+  const originalPath = process.env.PATH
+  process.env.PATH = decoyDirectory + ';' + (originalPath ?? '')
+  t.after(() => { process.env.PATH = originalPath })
+  const result = await f.runner.runCheck(f.action)
+  assert.equal(result.exitCode, 0)
+  assert.equal(result.state, 'passed')
+  assert.match(result.output, /\\/, 'the checkout helper (whoami) ran; a PATH decoy would not print a domain user')
+})
