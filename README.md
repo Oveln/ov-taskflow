@@ -1,115 +1,59 @@
 # ov-taskflow
 
-多任务并行开发编排。协调者拆任务、派设计、等你确认设计、派实施、调度多线审核、起实例验收、执行合并。
+通过 CLI 和 Skill 编排设计、实施、审核、检查、验收与合并。独立服务维护 Git 数据分支上的工作流状态，通过 MCP 连接 AI 工具，并提供只读看板。
 
-每个任务一个 git worktree。任务状态存在 git 孤儿分支里，不污染任何工作区。
+## 安装与开始
 
-## 流程
+需要 Node **24 或 26**、附带的 npm，以及 Git **2.31+**。当前版本为 **0.0.1-beta.1**，通过 [GitHub Releases](https://github.com/Oveln/ov-taskflow/releases/tag/v0.0.1-beta.1) 分发，尚未发布到 npm。
 
-```
-implement ⇄ review → checks → ready → done
-```
+下载 Release 中的 `ov-taskflow-service-0.0.1-beta.1.tgz`，执行：
 
-两道必须停下来等你的闸门：
-
-1. **设计确认** — 设计 agent 出完设计，协调者把设计交你确认，通过才派实施
-2. **合入前实例** — 审核与必需检查都过了，协调者起一个可运行实例交你验收，批准才合并
-
-## 角色
-
-| preset | 角色 | 模型（默认） | 写权限 |
-|---|---|---|---|
-| `taskflow-lead` | 协调 | 建 session 时选 | 无 |
-| `taskflow-design` | 设计 | `zai-coding-cn / glm-5.3` | 只有设计文档 |
-| `taskflow-implement` | 实施 | `opencode-go / deepseek-v4.1-flash` | 全量 |
-| `taskflow-review` | 审核 | `zai-coding-cn / glm-5.3-flash` + `xc / gpt-6.1-sol` | 无 |
-
-审核默认挂两条线，模型不同。加第三条见「改配置」。
-
-上表的模型是**出厂默认值**，实际生效值以 Settings → Taskflow 角色 为准。
-
-## 安装
-
-```bash
-# 在 DSH 里
-plugin_manager install_bundle target=<本目录绝对路径>
+```powershell
+npm install --global ./ov-taskflow-service-0.0.1-beta.1.tgz
+ov-taskflow setup --repo D:/projects/your-project
 ```
 
-或用 GUI 的 Plugins 页面安装本地目录。
+也可以在包含 `service/` 的源码目录执行：
 
-装完在 Plugins 里确认四个 `preset-taskflow-*` 都是 `active`。
-
-## 使用
-
-新建 session 时选 `Taskflow 协调` preset。然后：
-
-```
-taskflow init
-taskflow task add --title "登录重试"
+```powershell
+node scripts/install-service.mjs --repo D:/projects/your-project
 ```
 
-协调者会按 skill 里的流程走。你只需要在两处闸门回应。
+macOS/Linux 使用相同的命令，将项目路径换成 `/path/to/your-project`。
 
-## 改配置
+这个入口安装锁定的构建依赖、构建并打包 CLI、通过 npm 安装到全局位置，然后在目标项目的 `.agents/skills/` 中安装 `taskflow` 入口及配套角色 Skill。可用 `--prefix <目录>` 指定 npm 安装位置，或用 `--skills-dir <目录>` 指定宿主扫描的技能目录。自定义 prefix 的可执行目录需加入 PATH；安装输出也会提供不依赖 PATH 的调用路径。
 
-**改角色模型** — 打开 **Settings → Taskflow 角色**，四行角色各选 provider / model / 推理强度。
+安装之后，在目标 Git 仓库执行：
 
-保存即对**当前会话的下一次派发**生效，不需要新建会话、不需要重装 bundle、不需要重启。
-
-原理：四个 `subagent_*` 工具由顶层 `taskflow-roles` 行注册，`execute()` 里读**当前**配置；
-四个角色字段都是 `.volatile()`，所以保存走 Loader 的 volatile 通道原地更新引用，不重挂插件。
-
-`cordis.patch.yml` 里 `taskflow-roles` 的 `config` 只是**出厂默认值**，页面保存后会被 profile patch 覆盖。
-
-**加审核线** — 改三处：`lib/roles.js` 的 `ROLES` / `ROLE_PRESETS` / `ROLE_TOOLS` 三张表各加一项，
-`lib/config.js` 加一个 `.volatile()` 字段，`client.js` 的 `ROLES` 加一行显示。
-
-**改 compact 阈值** — 编辑对应 preset 里 `compaction-basic` 的 `thresholdRatio`（默认协调者 0.6，其他 0.8）。
-
-## 后端
-
-当前版本只支持本地 `local` 后端：`taskflow init --backend local`（传其它 backend 值会被拒绝）。没有远端 CI 集成——必需检查（`requiredChecks`）由 `check` 命令/工具在**固定提交上真实执行**，退出码由执行器产生；审核全部通过且必需检查全部真实通过后任务才进入 `ready`（待合入）。
-
-详细使用说明见 [docs/usage.md](docs/usage.md)。
-
-## 目录
-
-```
-ov-taskflow/
-  package.json
-  cordis.patch.yml                  # 顶层 taskflow-roles 行 + 4 个 preset
-  lib/config.js                     # 角色模型 Config schema（四个 .volatile() 字段）
-  lib/roles.js                      # Host 半边：注册四个 subagent_* 工具
-  client.js                         # Client 半边：Settings → Taskflow 角色 页面
-  scripts/taskflow.mjs              # 本地 CLI：init / task / publish / feedback / review / finding / check / query / diff / pause / resume / journal / doctor
-  tests/                             # 单元测试与端到端交付测试（node --test）
-  skills/taskflow/
-    SKILL.md                        # 流程手册
-    references/
-      roles.md                      # 角色职责、派单模板、缓存共享策略
-      ledger.md                     # ledger 格式与恢复
-      backends.md                   # 三种后端差异
-      failures.md                   # 失败模式
-  docs/design.md                    # 设计文档
+```powershell
+ov-taskflow doctor
+ov-taskflow init
+ov-taskflow serve
 ```
 
-## 依赖
+`serve` 保持在一个终端运行。按安装输出中的 `mcpConfig` 配置宿主的 MCP 连接，然后在 AI 工具里使用 `taskflow` Skill：例如“用 taskflow 推进这个项目，先整理任务和验收标准”。宿主需支持 Skill 与 MCP；真正的 agent 派发还依赖它的 Harness 能力。
 
-- `node`（跑 `taskflow.mjs`）
-- `git` 2.31+
+已有 CLI 时，新项目只需 `ov-taskflow setup --repo <项目目录>`。该命令只安装技能并输出配置，不创建工作流账本、不启动服务、不改宿主配置。相同内容可重复安装；发现已有技能内容不同会停止，保留用户修改。
 
-## 验证状态（诚实声明）
+也可从构建好的 `.tgz` 安装：
 
-- **程序测试**：`node --test`（单元测试 + `tests/e2e.test.mjs` 端到端本地交付套件），全部通过。E2E 使用一次性临时 Git 仓库与受控假子会话后端。
-- **已安装 Host 契约探针**：`scripts/host-probe.mjs` 在 Electron-as-Node 下运行，输出 `HOST-PROBE ALL OK`——这只是契约证据。
-- **模型驱动的真实执行**：本分支未验证。
-- **浏览器 / GUI 验证**：本分支未执行。
+```powershell
+npm install --global ./ov-taskflow-service-0.0.1-beta.1.tgz
+ov-taskflow setup --repo D:/projects/your-project
+```
 
-不要把契约探针或程序测试当成真实模型会话或 GUI 行为的验证。
+这是预览版。安装验证不代表所有平台和生产场景已验收。详见[首次使用、后端配置和流程图](docs/getting-started.md)、[发布说明](CHANGELOG.md)、[安装方案与同类工具参考](docs/installation.md)以及[验证记录](docs/verification/taskflow-current-architecture.md)。
 
-## 已知限制
+## 代码入口
 
-- 只支持 `local` 后端；CLI 的 `task set` / `claim` / `merge` / `verify` 被有意拒绝（退出码 1）——状态由业务事实推导，合并需要主 Session 里可核实的用户授权
-- 协调者的模型不能在 preset 里钉死，建 session 时选
-- worktree 之间不共享构建缓存，协调者需在派发时把策略写进任务书
-- 角色模型只暴露 provider / model / reasoningEffort 三项，`maxTokens` 与 compact 阈值仍要改 YAML
+| 位置 | 职责 |
+| --- | --- |
+| `service/` | 独立 CLI、工作流服务、MCP、只读网页与正式 Skill 的主实现 |
+| `service/src/cli/` | 命令行、setup 安装器与客户端 |
+| `service/skills/taskflow/` | 用户使用的统一 Skill 入口 |
+| `service/skills/taskflow-{coordinator,design,implement,review}/` | 角色指令和工具 schema |
+| `adapters/dsh/` | DSH 宿主适配，不是独立 CLI 的运行依赖 |
+| 根目录 `lib/`、`client.js`、`cordis.patch.yml`、`skills/` | 旧 DSH 插件及兼容代码，见[旧版说明](docs/legacy-dsh.md) |
+| `docs/verification/` | 架构、验证范围、未完成项与证据索引 |
+
+独立包文档见 [service/README.md](service/README.md)。根目录的旧 `package.json` 是 DSH 包描述；打包独立 CLI 使用 `service/package.json`。不要从根目录直接 `npm pack` 来发行独立版。

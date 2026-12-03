@@ -1,8 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { writeFileSync, existsSync } from 'node:fs'
+import { writeFileSync, readFileSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
-import { fixture, loadPreviousModules } from './helpers.mjs'
+import { fixture } from './helpers.mjs'
 import { Taskflow } from '../lib/taskflow.js'
 let runtimeModule, Runtime, normalizeSettings, resolveRoleSettings, buildPresetDefinition, roleKind, presetSnapshotId, queryList, queryTask, queryDiff, parseQueryCommand, activationResult
 try {
@@ -793,51 +793,27 @@ test('N2: the command grammar restores pathless revision file lists alongside ve
 
 // ---- recovery task 2: two-pass feedback delivery (N4) ----
 
-// The exact previous version whose REAL runtime must produce the legacy ledger state.
-const LEGACY_SHA = 'b38128623bc913f91c00553997564ccdc3363730'
+const legacyFeedback = JSON.parse(readFileSync(new URL('./fixtures/legacy-feedback.json', import.meta.url), 'utf8'))
 
-/**
- * Build the legacy state by RUNNING the real b381286 runtime (never by hand-writing operations):
- * A is saved before the implement binding (no operation); the binding is started (op0 accepted);
- * optionally repair-9 is left uncertain by a real failed continuation; then B is delivered with a
- * lost receipt (fb-1-2 uncertain, operation-backed).
- */
-async function legacyState(t, options = {}) {
-  const prev = await loadPreviousModules(t, LEGACY_SHA)
-  const OldRuntime = prev.runtime.TaskflowRuntime
-  const OldTaskflow = prev.taskflow.Taskflow
+// The data was captured by running the referenced historical runtime with fixture agents.
+// Both workspace path formats are substituted when loading into an isolated test repository.
+function legacyState(t, name = 'receiptLost') {
   const f = fixture(t)
-  const flow = new OldTaskflow(f.root)
-  flow.create({ title: '旧账本', ownerSessionId: 'lead-1' })
+  const expand = value => typeof value === 'string' ? value.replaceAll('@FIXTURE_NATIVE_PATH@', f.root).replaceAll('@FIXTURE_GIT_PATH@', f.root.replaceAll('\\', '/'))
+    : Array.isArray(value) ? value.map(expand)
+      : value && typeof value === 'object' ? Object.fromEntries(Object.entries(value).map(([key, field]) => [key, expand(field)]))
+        : value
+  const ledger = expand(legacyFeedback[name])
+  f.seedLedger(ledger)
   const backend = fakeBackend()
-  const oldRuntime = new OldRuntime({ subagents: backend, settings: () => settings })
-  const parent = { id: 'lead-1', session: { id: 'lead-1' } }
-  const early = await oldRuntime.deliverFeedback(parent, { repo: f.root, taskId: 1, text: 'LEGACY A', source: { sessionId: 'lead-1', messageId: 'm-A' } })
-  assert.equal(early.delivered, false, 'A is saved before the implement binding (no operation)')
-  await oldRuntime.dispatch({ repo: f.root, taskId: 1, role: 'implement', operationId: 'op0', prompt: '实现', cwd: f.root }, parent, new AbortController().signal)
-  if (options.repairBlocker) {
-    backend.sendMessage = async () => { throw new Error('receipt lost') }
-    await assert.rejects(oldRuntime.dispatch({ repo: f.root, taskId: 1, role: 'implement', operationId: 'repair-9', prompt: '修复其它', cwd: f.root }, parent, new AbortController().signal), /receipt lost/, 'a real failed continuation leaves repair-9 uncertain')
-  }
-  backend.sendMessage = async () => { throw new Error('receipt lost') }
-  const legacyGuard = options.repairBlocker
-    ? await assert.rejects(oldRuntime.deliverFeedback(parent, { repo: f.root, taskId: 1, text: 'LEGACY B', source: { sessionId: 'lead-1', messageId: 'm-B' } }), /未确认|receipt lost/, 'B lands in the ledger; its dispatch is refused')
-    : await assert.rejects(oldRuntime.deliverFeedback(parent, { repo: f.root, taskId: 1, text: 'LEGACY B', source: { sessionId: 'lead-1', messageId: 'm-B' } }), /receipt lost/, 'B lands in the ledger; its send receipt is lost')
-  void legacyGuard
-  const legacy = new OldTaskflow(f.root).get(1)
-  assert.equal(legacy.timeline.filter(e => e.kind === 'feedback').length, 2, 'both feedback events are persisted verbatim by the old runtime')
-  if (options.repairBlocker) {
-    assert.equal(legacy.operations['repair-9']?.state, 'uncertain', 'the old runtime really produced the repair-9 uncertain intent')
-    assert.equal(legacy.operations['fb-1-2'], undefined, 'B stays unsent with no operation')
-  } else {
-    assert.equal(legacy.operations['fb-1-2']?.state, 'uncertain', 'the old runtime really produced the fb-1-2 uncertain intent')
-    assert.equal(legacy.operations['fb-1-1'], undefined, 'A stayed unsent with no operation')
-  }
-  return { f, backend, parent, oldRuntime }
+  const binding = ledger.tasks[0].bindings.implement
+  backend.known.set(binding.childId, { childId: binding.childId, name: binding.name })
+  backend.catalog.add(binding.childId)
+  return { f, backend, parent: { id: 'lead-1', session: { id: 'lead-1' } } }
 }
 
 test('feedback upgrade reconciles existing uncertain operation before unsent backlog', async t => {
-  const { f, backend, parent } = await legacyState(t)
+  const { f, backend, parent } = legacyState(t)
   const historyCalls = []
   const runtime = new Runtime({
     subagents: backend, settings: () => settings,
@@ -869,7 +845,7 @@ test('feedback upgrade reconciles existing uncertain operation before unsent bac
 })
 
 test('feedback upgrade stops before unsent backlog when evidence is missing', async t => {
-  const { f, backend, parent } = await legacyState(t)
+  const { f, backend, parent } = legacyState(t)
   const historyCalls = []
   const runtime = new Runtime({
     subagents: backend, settings: () => settings,
@@ -889,9 +865,7 @@ test('feedback upgrade stops before unsent backlog when evidence is missing', as
 })
 
 test('feedback retry reconciles earlier intent and preserves source result', async t => {
-  const { f, backend, parent, oldRuntime } = await legacyState(t)
-  // C: one more unsent feedback event, saved by the REAL old runtime (its dispatch was refused).
-  await assert.rejects(oldRuntime.deliverFeedback(parent, { repo: f.root, taskId: 1, text: 'LEGACY C', source: { sessionId: 'lead-1', messageId: 'm-C' } }), /未确认|receipt lost/, 'C lands in the ledger even though the old runtime cannot dispatch it')
+  const { f, backend, parent } = legacyState(t, 'backlog')
   const runtime = new Runtime({
     subagents: backend, settings: () => settings,
     readChildHistory: async (childId, { marker: opMarker }) => [{ type: 'agent/inbox/spliced', seq: 2, messageId: 'inbox-2', text: `{"content":"${opMarker}"}` }],
@@ -917,7 +891,7 @@ test('feedback retry reconciles earlier intent and preserves source result', asy
 })
 
 test('feedback backlog reports unrelated uncertain operation id', async t => {
-  const { f, backend, parent } = await legacyState(t, { repairBlocker: true })
+  const { f, backend, parent } = legacyState(t, 'repairBlocked')
   const runtime = new Runtime({
     subagents: backend, settings: () => settings,
     readChildHistory: async () => [{ type: 'agent/inbox/spliced', seq: 3, messageId: 'inbox-3', text: 'evidence' }],

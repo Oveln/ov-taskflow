@@ -2,7 +2,7 @@
 
 ov-taskflow 是一个 DeepSeek Harness 插件：主 Session（协调者）拆任务、派发角色会话（设计 / 实施 / 多线审核）、按用户反馈续接原实施会话、在固定提交上执行检查，最终把任务交付到**待合入（ready）**。状态保存在项目仓库的 Git 账本分支（`refs/heads/taskflow-ledger`）里，不污染工作区。
 
-本文描述的行为以当前代码为准：`scripts/taskflow.mjs`（本地 CLI）、`lib/taskflow.js`（账本域）、`lib/runtime.js`（角色运行时）、`lib/checks.js`（检查执行器）、`lib/roles.js`（Host 工具注册）。
+前半部分说明旧插件和旧账本的用法，末尾的独立服务章节说明已初始化服务的项目如何操作。两种模式使用不同的账本分支。
 
 ## 安装
 
@@ -17,6 +17,8 @@ plugin_manager install_bundle target=<本目录绝对路径>
 依赖：`node`（跑 CLI 与检查命令）、`git`。无第三方 npm 依赖。
 
 ## 本地 CLI（scripts/taskflow.mjs）
+
+旧 CLI 用于尚未初始化独立服务的项目。项目已存在服务账本时，请使用 `ov-taskflow` 或服务 MCP。旧存储会在发布事务中核对服务账本尚未建立，避免并发初始化后两个写者继续工作。
 
 Host、CLI 和 UI 共用同一个账本域。全局参数：`--repo <目录>`（缺省为当前目录）。`--help` 打印帮助。
 
@@ -76,6 +78,7 @@ Host、CLI 和 UI 共用同一个账本域。全局参数：`--repo <目录>`（
 - 只有当对应 workspace 的 `prepare` **成功返回之后**，lead 的 create / resume 才保证其动态预设可解析。
 - prepare 成功之前（包括客户端未连接、prepare 持续失败：账本损坏、注册失败、工作区目录异常）**没有任何保证，也没有时间上界**。这不是短暂窗口。此时 Host 返回 `agent-preset/not-found`（create）或 `gateway/internal resume failed`（resume）。
 - 补充恢复路径：从默认预设会话跑 `/taskflow`、Host 重启后的 apply 屏障。看板对 prepare 失败只显示一行提示（该项目的 Taskflow 主会话暂不可用，直至恢复成功；**不显示预计时长**），`刷新`即重试；列表/详情照常可读。
+- 看板读数据走页面自带 RPC 载体（`connection.rpc.call('/api', 'taskflow/query' | 'taskflow/prepare', { args: { request } })`），**不再**挂载客户端 Remote contribution；`prepare` 在后台执行且只针对当前选中的项目，永不阻塞只读列表（原先对全部已登记项目各做一次恢复）。
 - `prepare` 是幂等的：只读账本、只写 Host 预设注册表与运行时内存，不写 ledger，不启动/发送任何子会话。
 
 ## 合并边界
@@ -90,10 +93,39 @@ Host、CLI 和 UI 共用同一个账本域。全局参数：`--repo <目录>`（
 | 程序测试 | `node --test`（单元 + 本 E2E 套件）全绿；E2E 使用一次性临时 Git 仓库与受控假子会话后端 |
 | 已安装 Host 契约探针 | `scripts/host-probe.mjs` 在 Electron-as-Node 下运行，`HOST-PROBE ALL OK`；**仅契约证据** |
 | 模型驱动的真实执行 | 本分支**未验证** |
-| 浏览器 / GUI 验证 | 本分支**未执行** |
+| 浏览器 / GUI 验证 | 已做真实 GUI 症状取证与页面 RPC 载体实测（有效会话 cookie 直接 `POST /api/taskflow/query` → 200 / 21 条任务）；修复后的看板渲染由 Node 渲染测试覆盖，**未做浏览器自动化回归** |
 
-后两类不是"已验证只是没写"——是不曾做过。请勿据本文推断真实模型会话或 GUI 行为已获验证。
+这张表记录旧插件的证据范围。独立服务的模型会话、浏览器和安装包结果见后文的宿主验收矩阵。
 
 ## 端到端测试覆盖
 
 `tests/e2e.test.mjs` 在一次性临时 Git 仓库 + 受控假子会话后端上覆盖：完整本地交付闭环（init → 建任务 → 派实施 → 发布 → 双审核 → 反馈续接原实施会话 → 修复发布下一版 → 复审 → 真实执行检查 → `ready`）、旧版本审核结果被拒、accepted 操作重试不重复派发、无证据的不确定反馈保持阻塞且可诊断。
+## 独立服务的 DSH 工具入口
+
+已用独立服务初始化的仓库，可以在 DSH 协调者会话中通过 `taskflow` 的
+`service` 动作查询和提交服务请求。先在项目目录运行 `ov-taskflow serve`，
+然后用以下 `input` 查看当前工作区的任务。
+
+```json
+{"kind":"query","query":{"kind":"tasks","cursor":null,"limit":20}}
+```
+
+`kind: "command"` 接受完整的标准 `envelope`。复用同一请求时保留原
+`requestId` 和版本。`kind: "board"` 返回本机独立服务的只读看板地址。
+工作区从 DSH 调用会话取得。旧工具动作在独立服务仓库会报错，服务离线时也一样。
+
+首次派发使用 `kind: "dispatch"`。信封中的命令为
+`assignment.transition`，动作填 `prepare`，`assignmentId` 和
+`sessionRef` 均填 `null`。使用当前任务的版本和固定请求 ID。
+宿主为子会话预留身份，在服务核对的工作区启动角色，并由子会话通过
+`service` 确认派发、读取上下文和提交结果。角色凭据由宿主持有。
+启动结果不确定时应先核对原子会话。
+
+实施反馈可使用 `kind: "resume_feedback"` 和标准 `feedback` 信封。
+宿主先保存反馈，再核对当前版本、原实施会话及其工作区，然后向原会话
+发送续接包。重放时可从原会话的收件记录核对丢失的发送回执。
+宿主重启后的凭据恢复以及需要更换检出的角色续接仍待接入。
+
+使用独立服务时，可参考 [DSH 接入示例](../service/examples/dsh/README.md) 和
+[Codex CLI 接入示例](../service/examples/codex/README.md)。
+[宿主验收矩阵](verification/taskflow-harness-matrix.md) 记录了实测的启动、续接、收件和角色身份范围。

@@ -20,7 +20,7 @@ export class LocalTaskBackend implements TaskBackend {
   private readonly snapshot: ProjectSnapshot
   private readonly clock: Clock
   constructor(snapshot: ProjectSnapshot, clock: Clock = wallClock) { this.snapshot = structuredClone(snapshot); this.clock = clock }
-  capabilities(): BackendCapabilities { return { taskQuery: true, taskMutation: true, pullRequestQuery: false, pullRequestPublication: false, reviewQuery: false, checksQuery: false, conditionalUpdate: true, expectedHeadMerge: false, markerReconcile: false } }
+  capabilities(): BackendCapabilities { return { taskQuery: true, taskMutation: true, pullRequestQuery: false, pullRequestPublication: false, reviewQuery: false, checksQuery: false, conditionalUpdate: true, expectedHeadMerge: false, markerReconcile: false, guards: { taskUpdate: 'atomic-version', taskClose: 'atomic-version', pullRequestUpdate: 'unsupported', mergeHead: false, mergeTarget: false } } }
   private task(ref: BackendRef): Task {
     const task = this.snapshot.localTasks[ref.nativeId]
     if (!task || !sameRef(task.backendRef, ref)) throw new Error('not_found: local task identity does not belong to this project')

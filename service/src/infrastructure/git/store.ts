@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { z } from 'zod'
 import { projectSnapshotSchema } from '../../contracts/backend.ts'
 import type { GitProjectStore as StorePort, RepositoryIdentity, ProjectSnapshot, InitResult } from '../../contracts/backend.ts'
-import { parseConfig } from '../../contracts/config.ts'
+import { parseConfig, remoteProjectOf } from '../../contracts/config.ts'
 import type { ProjectConfig } from '../../contracts/config.ts'
 import { actorContextSchema, oidSchema } from '../../contracts/model.ts'
 import type { ActorContext, Oid } from '../../contracts/model.ts'
@@ -75,6 +75,7 @@ async function refTip(repo: RepositoryIdentity): Promise<Oid | null> {
 function filesOf(snapshot: ProjectSnapshot): Record<string, unknown> {
   const files: Record<string, unknown> = { 'project.json': snapshot.project, 'config.json': snapshot.config }
   for (const task of Object.values(snapshot.localTasks)) files['tasks/' + task.taskId + '.json'] = task
+  for (const task of Object.values(snapshot.managedNativeTasks ?? {})) files['native-tasks/' + task.taskId + '.json'] = task
   for (const [id, pr] of Object.entries(snapshot.localPullRequests)) files['pull-requests/' + digest(id) + '.json'] = pr
   for (const workflow of Object.values(snapshot.workflows)) files['workflow/' + workflow.taskKey + '/state.json'] = workflow
   for (const [id, operation] of Object.entries(snapshot.operations)) files['operations/' + digest(id) + '.json'] = operation
@@ -83,20 +84,94 @@ function filesOf(snapshot: ProjectSnapshot): Record<string, unknown> {
   return files
 }
 
+async function treeBlobs(repo: RepositoryIdentity, tip: Oid): Promise<{ blob: string; path: string }[]> {
+  const result = await runGit(repo.worktree, ['ls-tree', '-rz', '--full-tree', tip])
+  if (result.status !== 0) throw new Error('corrupt_metadata: cannot read tree')
+  return result.stdout.toString('utf8').split('\0').filter(Boolean).map(entry => {
+    const match = /^100644 blob ([0-9a-f]+)\t(.+)$/u.exec(entry)
+    if (!match?.[1] || !match[2]) throw new Error('corrupt_metadata: unexpected tree entry')
+    return { blob: oidSchema.parse(match[1]), path: match[2] }
+  })
+}
+
+/** Bounded batches preserve the existing per-entity limit and avoid one process per JSON file. */
+async function* metadataValues(repo: RepositoryIdentity, entries: { blob: string; path: string }[]) {
+  const maxEntityBytes = 2 * 1024 * 1024
+  for (let start = 0; start < entries.length; start += 16) {
+    const batch = entries.slice(start, start + 16)
+    const result = await runGit(repo.worktree, ['cat-file', '--batch'], { input: batch.map(entry => entry.blob + '\n').join(''), maxBytes: batch.length * (maxEntityBytes + 100) })
+    if (result.status !== 0) throw new Error('corrupt_metadata: cannot read objects')
+    let offset = 0
+    for (const entry of batch) {
+      const end = result.stdout.indexOf(10, offset)
+      if (end < 0) throw new Error('corrupt_metadata: incomplete object header')
+      const header = /^([0-9a-f]+) blob ([0-9]+)$/.exec(result.stdout.subarray(offset, end).toString('ascii'))
+      const bytes = Number(header?.[2])
+      if (header?.[1] !== entry.blob || !Number.isSafeInteger(bytes) || bytes < 0 || bytes > maxEntityBytes) throw new Error('corrupt_metadata: invalid metadata object')
+      offset = end + 1
+      if (offset + bytes >= result.stdout.length || result.stdout[offset + bytes] !== 10) throw new Error('corrupt_metadata: incomplete object contents')
+      const value: unknown = JSON.parse(result.stdout.subarray(offset, offset + bytes).toString('utf8'))
+      offset += bytes + 1
+      yield { path: entry.path, value }
+    }
+    if (offset !== result.stdout.length) throw new Error('corrupt_metadata: trailing object output')
+  }
+}
+
 function validate(snapshot: ProjectSnapshot): ProjectSnapshot {
   const parsed = projectSnapshotSchema.parse(snapshot)
-  const numbers = new Set<number>(), keys = new Set<string>()
-  for (const [id, task] of Object.entries(parsed.localTasks)) {
-    if (id !== String(task.taskId) || numbers.has(task.taskId) || keys.has(task.taskKey) || task.projectId !== parsed.project.projectId || task.backendRef.type !== 'local' || task.backendRef.project !== task.projectId || task.backendRef.instance !== task.projectId || task.backendRef.objectType !== 'issue' || task.backendRef.nativeId !== id) throw new Error('corrupt_metadata: invalid local task identity')
-    numbers.add(task.taskId); keys.add(task.taskKey)
-    const workflow = parsed.workflows[task.taskKey]
-    if (!workflow || workflow.taskId !== task.taskId || workflow.taskKey !== task.taskKey || workflow.stamp.taskVersion !== task.taskVersion) throw new Error('corrupt_metadata: missing or inconsistent workflow')
+  const taskKeys = new Map<number, string>(), keys = new Set<string>()
+  const register = (taskId: number, taskKey: string): void => {
+    if (taskKeys.has(taskId) || keys.has(taskKey)) throw new Error('corrupt_metadata: duplicate managed task identity')
+    const workflow = Object.hasOwn(parsed.workflows, taskKey) ? parsed.workflows[taskKey] : undefined
+    if (!workflow || workflow.taskId !== taskId || workflow.taskKey !== taskKey) throw new Error('corrupt_metadata: missing or inconsistent workflow')
+    taskKeys.set(taskId, taskKey)
+    keys.add(taskKey)
   }
-  for (const [key, workflow] of Object.entries(parsed.workflows)) if (key !== workflow.taskKey || !numbers.has(workflow.taskId)) throw new Error('corrupt_metadata: orphan workflow')
+  for (const [id, task] of Object.entries(parsed.localTasks)) {
+    if (id !== String(task.taskId) || task.projectId !== parsed.project.projectId || task.backendRef.type !== 'local' || task.backendRef.project !== task.projectId || task.backendRef.instance !== task.projectId || task.backendRef.objectType !== 'issue' || task.backendRef.nativeId !== id) throw new Error('corrupt_metadata: invalid local task identity')
+    register(task.taskId, task.taskKey)
+    if (parsed.workflows[task.taskKey]!.stamp.taskVersion !== task.taskVersion) throw new Error('corrupt_metadata: inconsistent local task version')
+  }
+  const nativeIds = new Set<string>(), nativeNumbers = new Set<string>()
+  const backend = parsed.config.backend
+  for (const [id, task] of Object.entries(parsed.managedNativeTasks ?? {})) {
+    if (id !== String(task.taskId) || backend.type === 'local' || task.target.targetRef !== parsed.repository.targetRef) throw new Error('corrupt_metadata: invalid native task registration')
+    const { instance, project } = remoteProjectOf(backend)
+    const refs = [[task.issue, 'issue'], [task.pullRequest, 'pr']] as const
+    for (const [ref, type] of refs) {
+      if (ref === null) continue
+      if (ref.type !== backend.type || ref.instance !== instance || ref.project !== project || ref.objectType !== type || ref.nativeNumber === undefined) throw new Error('corrupt_metadata: invalid managed native reference')
+      const nativeId = type + ':' + ref.nativeId, nativeNumber = type + ':' + ref.nativeNumber
+      if (nativeIds.has(nativeId) || nativeNumbers.has(nativeNumber)) throw new Error('corrupt_metadata: duplicate managed native reference')
+      nativeIds.add(nativeId)
+      nativeNumbers.add(nativeNumber)
+    }
+    register(task.taskId, task.taskKey)
+    if (task.acceptancePlanId !== null && !Object.hasOwn(parsed.workflows[task.taskKey]!.acceptancePlans, task.acceptancePlanId)) throw new Error('corrupt_metadata: missing native task acceptance plan')
+  }
+  for (const [key, workflow] of Object.entries(parsed.workflows)) if (key !== workflow.taskKey || taskKeys.get(workflow.taskId) !== key) throw new Error('corrupt_metadata: orphan workflow')
   for (const [id, operation] of Object.entries(parsed.operations)) if (id !== operation.operationId) throw new Error('corrupt_metadata: operation identity mismatch')
-  for (const [id, request] of Object.entries(parsed.requests)) if (id !== digest(request.requestId) || !parsed.operations[request.operationId] || !parsed.localTasks[String(request.taskId)]) throw new Error('corrupt_metadata: orphan request')
+  for (const [id, request] of Object.entries(parsed.requests)) if (id !== digest(request.requestId) || !Object.hasOwn(parsed.operations, request.operationId) || !taskKeys.has(request.taskId)) throw new Error('corrupt_metadata: orphan request')
   for (const [id, event] of Object.entries(parsed.events)) if (id !== event.eventId || !keys.has(event.taskKey)) throw new Error('corrupt_metadata: orphan workflow event')
   return parsed
+}
+
+/** Code refs required to keep every frozen revision reachable. */
+export function protectedCodeRefs(snapshot: ProjectSnapshot): ReadonlyMap<string, string> {
+  const protectedRefs = new Map<string, string>()
+  for (const task of [...Object.values(snapshot.localTasks), ...Object.values(snapshot.managedNativeTasks ?? {})]) protectedRefs.set('refs/ov-taskflow/tasks/' + task.taskKey + '/base', task.target.baseOid)
+  for (const workflow of Object.values(snapshot.workflows)) for (const revision of Object.values(workflow.deliveries)) {
+    const prefix = 'refs/ov-taskflow/revisions/' + digest(revision.revisionId)
+    for (const [ref, oid] of [[prefix + '/head', revision.head], [prefix + '/base', revision.baseOid]] as const) {
+      if (protectedRefs.has(ref) && protectedRefs.get(ref) !== oid) throw new Error('stale_version: revision protection identity collision')
+      protectedRefs.set(ref, oid)
+    }
+  }
+  for (const workflow of Object.values(snapshot.workflows)) {
+    if (workflow.localMerge) protectedRefs.set('refs/ov-taskflow/merges/' + digest(workflow.localMerge.operationId), workflow.localMerge.candidate)
+  }
+  return protectedRefs
 }
 
 async function publish(repo: RepositoryIdentity, snapshot: ProjectSnapshot, oldTip: Oid | null): Promise<Oid> {
@@ -105,10 +180,16 @@ async function publish(repo: RepositoryIdentity, snapshot: ProjectSnapshot, oldT
     const env = { GIT_INDEX_FILE: join(temp, 'index'), GIT_AUTHOR_NAME: 'Taskflow Service', GIT_AUTHOR_EMAIL: 'taskflow@localhost', GIT_COMMITTER_NAME: 'Taskflow Service', GIT_COMMITTER_EMAIL: 'taskflow@localhost' }
     await git(repo.worktree, ['read-tree', '--empty'], { env })
     const entries: string[] = []
+    const existing = new Set(oldTip === null ? [] : (await treeBlobs(repo, oldTip)).map(entry => entry.blob))
     for (const [path, value] of Object.entries(filesOf(snapshot)).sort(([a], [b]) => a.localeCompare(b))) {
       const input = JSON.stringify(value, null, 2) + '\n'
-      if (Buffer.byteLength(input, 'utf8') > 2 * 1024 * 1024) throw new Error('invalid_request: metadata_entity_too_large')
-      const oid = await git(repo.worktree, ['hash-object', '-w', '--stdin'], { input, env })
+      const bytes = Buffer.byteLength(input, 'utf8')
+      if (bytes > 2 * 1024 * 1024) throw new Error('invalid_request: metadata_entity_too_large')
+      const oid = createHash(repo.objectFormat).update('blob ' + bytes + '\0').update(input).digest('hex')
+      if (!existing.has(oid)) {
+        if (await git(repo.worktree, ['hash-object', '-w', '--stdin'], { input, env }) !== oid) throw new Error('corrupt_metadata: written object identity differs')
+        existing.add(oid)
+      }
       entries.push('100644 ' + oid + '	' + path + '\0')
     }
     await git(repo.worktree, ['update-index', '-z', '--index-info'], { input: entries.join(''), env })
@@ -119,15 +200,7 @@ async function publish(repo: RepositoryIdentity, snapshot: ProjectSnapshot, oldT
     await assertWritableWorktrees(repo)
     const expected = oldTip ?? '0'.repeat(repo.objectFormat === 'sha1' ? 40 : 64)
     // Publish metadata and immutable code evidence in one Git ref transaction.
-    const protectedRefs = new Map<string, string>()
-    for (const task of Object.values(snapshot.localTasks)) protectedRefs.set('refs/ov-taskflow/tasks/' + task.taskKey + '/base', task.target.baseOid)
-    for (const workflow of Object.values(snapshot.workflows)) for (const revision of Object.values(workflow.deliveries)) {
-      const prefix = 'refs/ov-taskflow/revisions/' + digest(revision.revisionId)
-      for (const [ref, oid] of [[prefix + '/head', revision.head], [prefix + '/base', revision.baseOid]] as const) {
-        if (protectedRefs.has(ref) && protectedRefs.get(ref) !== oid) throw new Error('stale_version: revision protection identity collision')
-        protectedRefs.set(ref, oid)
-      }
-    }
+    const protectedRefs = protectedCodeRefs(snapshot)
     const commands = ['start', 'update ' + METADATA_REF + ' ' + tip + ' ' + expected]
     const observedRefs = new Map<string, string>()
     if (protectedRefs.size) {
@@ -167,17 +240,12 @@ export class GitProjectStore implements StorePort {
     if (tip === null) throw new Error('needs_init: initialize this repository first')
     const subject = await git(repo.worktree, ['show', '-s', '--format=%s', tip])
     if (!subject.startsWith(SUBJECT_PREFIX)) throw new Error('external_metadata_change: non-service metadata commit')
-    const result = await runGit(repo.worktree, ['ls-tree', '-rz', '--full-tree', tip])
-    if (result.status !== 0) throw new Error('corrupt_metadata: cannot read tree')
-    const raw: { project?: unknown; config?: unknown; localTasks: Record<string, unknown>; localPullRequests: Record<string, unknown>; workflows: Record<string, unknown>; operations: Record<string, unknown>; requests: Record<string, unknown>; events: Record<string, unknown> } = { localTasks: {}, localPullRequests: {}, workflows: {}, operations: {}, requests: {}, events: {} }
+    const entries = await treeBlobs(repo, tip)
+    const raw: { project?: unknown; config?: unknown; localTasks: Record<string, unknown>; localPullRequests: Record<string, unknown>; managedNativeTasks?: Record<string, unknown>; workflows: Record<string, unknown>; operations: Record<string, unknown>; requests: Record<string, unknown>; events: Record<string, unknown> } = { localTasks: {}, localPullRequests: {}, workflows: {}, operations: {}, requests: {}, events: {} }
     const seen = new Set<string>()
-    for (const entry of result.stdout.toString('utf8').split('\0').filter(Boolean)) {
-      const match = /^(100644) blob ([0-9a-f]+)	(.+)$/u.exec(entry)
-      if (!match) throw new Error('corrupt_metadata: unexpected tree entry')
-      const [, , blob, path] = match
-      if (!blob || !path || seen.has(path)) throw new Error('corrupt_metadata: duplicate path')
+    for await (const { path, value } of metadataValues(repo, entries)) {
+      if (seen.has(path)) throw new Error('corrupt_metadata: duplicate path')
       seen.add(path)
-      const value: unknown = JSON.parse(await git(repo.worktree, ['cat-file', 'blob', blob], { maxBytes: 2 * 1024 * 1024 }))
       if (path === 'project.json') raw.project = value
       else if (path === 'config.json') raw.config = value
       else {
@@ -185,6 +253,7 @@ export class GitProjectStore implements StorePort {
         const object = value as Record<string, unknown>
         let container: Record<string, unknown>, id: unknown
         if (/^tasks\/[1-9][0-9]*\.json$/.test(path)) { container = raw.localTasks; id = String(object.taskId) }
+        else if (/^native-tasks\/[1-9][0-9]*\.json$/.test(path)) { container = raw.managedNativeTasks ??= {}; id = String(object.taskId) }
         else if (/^pull-requests\/[0-9a-f]{64}\.json$/.test(path)) { container = raw.localPullRequests; id = object.localPullRequestId }
         else if (/^workflow\/[a-z0-9-]+\/state\.json$/.test(path)) { container = raw.workflows; id = object.taskKey }
         else if (/^operations\/[0-9a-f]{64}\.json$/.test(path)) { container = raw.operations; id = object.operationId }
@@ -232,7 +301,6 @@ export async function initializeProject(repo: RepositoryIdentity, configuration:
   actorContextSchema.parse(actor)
   if (actor.role !== 'coordinator' || !actor.scopes.includes('*')) throw new Error('authorization_required: local operator required')
   const config = parseConfig(configuration)
-  if (config.backend.type !== 'local') throw new Error('capability_missing: only local backend is available')
   return withLock(repo, async () => {
     await assertWritableWorktrees(repo)
     if (await refTip(repo) !== null) {

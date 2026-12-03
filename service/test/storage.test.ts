@@ -23,7 +23,7 @@ for (const objectFormat of ['sha1', 'sha256'] as const) {
     const result = await createLocalTask(store, createEnvelope(), actor)
     assert.equal(result.ok, true)
     const after = await store.read()
-    assert.equal(f.git(['rev-list', '--count', before.tip + '..' + after.tip]), '1')
+    assert.equal(f.git(['rev-list', '--count', before.tip + '..' + after.tip, '--']), '1')
     assert.equal(after.tip, f.git(['rev-parse', 'refs/heads/ov-taskflow']))
     assert.equal(f.git(['symbolic-ref', '--short', 'HEAD']), 'main')
     assert.equal(f.git(['rev-parse', 'HEAD']), f.base)
@@ -42,7 +42,38 @@ for (const objectFormat of ['sha1', 'sha256'] as const) {
     const reopened = await GitProjectStore.open(await locateRepository(f.root))
     assert.deepEqual(await reopened.read(), after)
   })
+
+  test('batched_metadata_roundtrip_preserves_unicode_multiple_batches_and_existing_objects_' + objectFormat, async t => {
+    const f = await repoFixture(t, { objectFormat })
+    const repo = await locateRepository(f.root)
+    await initializeProject(repo, config, actor)
+    const store = await GitProjectStore.open(repo), initial = await store.read()
+    const body = '多字节材料\n原始反馈 '.repeat(200)
+    for (let index = 0; index < 3; index++) {
+      const envelope = createEnvelope('batch-' + index, '任务 ' + index)
+      if (envelope.command.kind !== 'task.create') throw new Error('fixture')
+      envelope.command.body = body
+      assert.equal((await createLocalTask(store, envelope, actor)).ok, true)
+    }
+    const after = await store.read()
+    assert.ok(f.git(['ls-tree', '-r', '--name-only', after.tip]).split('\n').length > 16)
+    assert.equal(Object.keys(after.localTasks).length, 3)
+    assert.ok(Object.values(after.localTasks).every(task => task.body === body))
+    assert.deepEqual(await (await GitProjectStore.open(repo)).read(), after)
+    assert.equal(f.git(['rev-parse', after.tip + ':config.json']), f.git(['rev-parse', initial.tip + ':config.json']))
+  })
 }
+
+test('batched_metadata_rejects_an_oversized_individual_blob_before_parsing_it', async t => {
+  const f = await repoFixture(t), repo = await locateRepository(f.root)
+  await initializeProject(repo, config, actor)
+  const store = await GitProjectStore.open(repo), before = await store.read()
+  f.git(['switch', 'ov-taskflow'])
+  f.write('project.json', JSON.stringify(before.project) + ' '.repeat(2 * 1024 * 1024))
+  f.commit('ov-taskflow service v1 ' + before.project.writerId)
+  f.git(['switch', 'main'])
+  await assert.rejects(store.read(), /corrupt_metadata|git_output_limit/)
+})
 
 test('linked_worktree_shares_common_dir', async t => {
   const f = await repoFixture(t)

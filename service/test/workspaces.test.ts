@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { applicationFixture, unwrap } from './helpers.ts'
 import { WorkspaceManager } from '../src/infrastructure/workspaces.ts'
@@ -38,6 +39,19 @@ test('workspace_creation_receipt_loss_reuses_directory', async t => {
   assert.equal(readdirSync(join(f.identity.commonDir, 'ov-taskflow', 'workspaces', 'trees')).length, 1)
   assert.equal(Object.values((await f.store.read()).operations).find(op => op.action?.actionId === action.actionId)?.receipt, null)
   await assert.rejects(reopened.ensure({ ...action, payload: { ...action.payload, taskKey: 'task-other' } }), rejection('stale_version'))
+})
+
+test('deep Windows workspace creates a populated checkout and reopens its original branch', { skip: process.platform !== 'win32' }, async t => {
+  const padding = Math.max(0, 154 - Buffer.byteLength(tmpdir()))
+  const f = await applicationFixture(t, { name: 'deep-workspace-' + 'p'.repeat(padding), designRequired: false })
+  const action = await f.intent('implement', 'deep-workspace')
+  const area = await f.workspace.ensure(action)
+  assert.ok(Buffer.byteLength(join(area.cwd, '.git')) > 220)
+  assert.equal(readFileSync(join(area.cwd, 'README.md'), 'utf8'), 'taskflow test repository\n')
+  assert.equal(await git(area.cwd, ['status', '--porcelain']), '')
+  assert.equal(area.head, f.repo.base)
+  assert.equal((await new WorkspaceManager(f.deps).ensure(action)).cwd, area.cwd)
+  assert.equal(f.repo.git(['symbolic-ref', '--short', 'HEAD']), 'main')
 })
 
 test('review_and_acceptance_use_fixed_detached_head', async t => {

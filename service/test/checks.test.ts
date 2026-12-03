@@ -3,6 +3,7 @@ import type { TestContext } from 'node:test'
 import assert from 'node:assert/strict'
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
+import { tmpdir } from 'node:os'
 import { createAdvance } from '../src/engine/advance.ts'
 import { CheckRunner } from '../src/infrastructure/checks.ts'
 import type { CheckAction, CheckOutcome } from '../src/infrastructure/checks.ts'
@@ -12,12 +13,13 @@ import { currentStamp, factsFromSnapshot, deriveWorkflow } from '../src/domain/w
 import { git } from '../src/infrastructure/git/runner.ts'
 import { applicationFixture, scenario, unwrap } from './helpers.ts'
 import { OperationJournal } from '../src/engine/operations.ts'
+import { fileProcess } from './process-fixture.ts'
 
 type CheckContext = { head: string; commonDir: string }
-async function fixture(t: TestContext, code: string | ((root: string, context: CheckContext) => string) = "process.stdout.write(require('node:fs').readFileSync('payload.txt','utf8'))", timeoutMs: number | null = null, beforeCommit?: (root: string) => void) {
+async function fixture(t: TestContext, code: string | ((root: string, context: CheckContext) => string) = "process.stdout.write(require('node:fs').readFileSync('payload.txt','utf8'))", timeoutMs: number | null = null, beforeCommit?: (root: string) => void, name?: string) {
   let runner: CheckRunner | undefined
   t.after(async () => { await runner?.dispose() })
-  const f = await applicationFixture(t, { designRequired: false })
+  const f = await applicationFixture(t, { designRequired: false, name })
   f.repo.git(['checkout', '-b', 'delivery-branch'])
   f.repo.write('payload.txt', 'exact LF bytes\nsecond line\n')
   beforeCommit?.(f.repo.root)
@@ -33,6 +35,7 @@ async function fixture(t: TestContext, code: string | ((root: string, context: C
     w.assignments = reviewed.assignments; w.reviews = reviewed.reviews; w.deliveries['delivery-1']!.assignmentId = 'implement'
     for (const review of Object.values(w.reviews)) review.revisionId = 'delivery-1'
     const configured = draft.config.workflow.checks[0]!
+    assert.ok(configured.source === 'local')
     w.checkPlans.plan = { planId: 'plan', taskKey: task.taskKey, revisionId: 'delivery-1', stamp: w.stamp, policyDigest: digest(draft.config.workflow), digest: digest(draft.config.workflow.checks), checks: [{ ...configured, required: true, timeoutMs }], createdAt: f.now }
     action = { actionId: 'run-node-1', kind: 'run_checks', stamp: { ...w.stamp }, payload: { taskId: 1, planId: 'plan', checkId: 'node' } }
     draft.operations.check = { operationId: 'check', requestDigest: digest(action), taskId: 1, taskKey: task.taskKey, action, stamp: { ...w.stamp }, target: { kind: 'task', nativeRef: task.backendRef, branchRef: null }, state: 'in_flight', attempts: 1, receipt: null, owner: f.lead.principalId, createdAt: f.now, updatedAt: f.now, frozenRequest: { config: draft.config, task, feedback: w.feedback, checkPlan: w.checkPlans.plan! } }
@@ -40,6 +43,18 @@ async function fixture(t: TestContext, code: string | ((root: string, context: C
   runner = new CheckRunner(f.deps)
   return { ...f, runner, action, head }
 }
+
+test('deep Windows check runs the frozen checkout and removes its registration', { skip: process.platform !== 'win32' }, async t => {
+  const padding = Math.max(0, 145 - Buffer.byteLength(tmpdir()))
+  const f = await fixture(t, undefined, null, root => {
+    const configured = fileProcess('git', ['config', 'core.longpaths', 'true'], root)
+    assert.equal(configured.status, 0, configured.stderr)
+  }, 'deep-check-' + 'p'.repeat(padding))
+  const outcome = await f.runner.runCheck(f.action)
+  assert.equal(outcome.state, 'passed')
+  assert.equal(outcome.output, 'exact LF bytes\nsecond line\n')
+  assert.equal(f.repo.git(['worktree', 'list', '--porcelain']).split('\n').filter(line => line.startsWith('worktree ')).length, 1)
+})
 
 test('pending_replaces_old_green_before_checkout', async t => {
   const f = await fixture(t), snapshot = await f.store.read()
@@ -124,6 +139,7 @@ test('failed_start_is_127_and_same_attempt_is_not_resent', async t => {
     const argv = ['no-such-taskflow-executable-777']
     const w = draft.workflows[draft.localTasks['1']!.taskKey]!, plan = w.checkPlans.plan!
     const configured = draft.config.workflow.checks[0]!, frozen = plan.checks[0]!
+    assert.ok(configured.source === 'local' && frozen.source === 'local')
     configured.argv = argv
     frozen.argv = argv; plan.digest = digest(draft.config.workflow.checks); plan.policyDigest = digest(draft.config.workflow)
     w.stamp.configRevision = draft.project.configRevision + 1
@@ -394,6 +410,9 @@ test('unknown_inspection_history_keeps_blocking_a_new_plan_run', async t => {
   assert.equal(before.receipt, null)
   assert.equal(before.history?.at(-1)?.outcome.status, 'uncertain')
   const app = createApplication({ ...f.deps, workspace: f.workspace, executor: f.runner, backends: { get: () => { throw new Error('unused') } } })
+  const status = await app.query({ kind: 'status', taskId: 1, cursor: null, limit: 1 }, f.lead)
+  assert.ok(status.ok)
+  assert.equal(status.projection.waitingFor, 'operation_uncertain')
   const baseline = Object.keys((await f.store.read()).operations).length
   const envelope = { schemaVersion: 1 as const, requestId: 'new-plan-with-unknown', expectedVersion: f.action.stamp, command: { kind: 'check.run' as const, taskId: 1, revisionId: 'delivery-1', planId: 'plan-new', checkId: 'node', attemptId: null } }
   const rejected = await app.execute(envelope, f.lead)

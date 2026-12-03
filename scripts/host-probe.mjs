@@ -27,7 +27,7 @@
 import { registerHooks, stripTypeScriptTypes } from 'node:module'
 import { pathToFileURL, fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
-import { readFileSync, writeFileSync, mkdtempSync } from 'node:fs'
+import { readFileSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 
 const hostRoot = process.env.DSH_HOST_ROOT || 'C:/Users/Oveln/AppData/Local/Programs/DeepSeek Harness/resources/app.asar/dsh'
@@ -436,6 +436,55 @@ check('presets.persisted', Object.keys(savedPresets).length >= 2 && savedPresets
 const rebuiltCreate = await rebuiltTools.get('taskflow').execute({ action: 'create', input: JSON.stringify({ title: 'rebuilt lead owns' }) }, { agent: leadAgent, signal })
 check('lead.readDocument.hit.trusts', parse(rebuiltCreate.data).ownerSessionId === 'new-lead')
 check('bootstrap.restored.at.apply', Object.keys(savedPresets).every(id => rebuiltRegistry.has(id)), `rebuilt registry: ${[...rebuiltRegistry.keys()].join(',')}`)
+
+// Exercise the public tool entry through DSH's installed output pipeline and a real daemon.
+const disposable = fixture({ after() {} })
+const roleDirectory = services.workingDirectory
+let taskflowService
+try {
+  const { main } = await import('../service/dist/src/cli/main.js')
+  const { locateRepository } = await import('../service/dist/src/infrastructure/git/repository.js')
+  const { startService } = await import('../service/dist/src/server/lifecycle.js')
+  const code = await main(['init', '--repo', disposable.root], { out() {}, err(message) { throw new Error(message) } })
+  if (code !== 0) throw new Error('disposable service fixture initialization failed')
+  services.workingDirectory = { async ensure() { return disposable.root } }
+  const createRequest = { action: 'service', input: JSON.stringify({ kind: 'command', envelope: {
+    schemaVersion: 1, requestId: 'dsh-host-probe-create', expectedVersion: null,
+    command: { kind: 'task.create', title: 'DSH tool pipeline fixture', body: '', target: null, acceptance: null, policy: null },
+  } }) }
+  const legacy = await call({ action: 'create', input: '{"title":"Unexpected legacy write"}' }).then(() => false, () => true)
+  const offline = await call(createRequest).then(() => false, () => true)
+  check('service.no_legacy_fallback', legacy && offline && disposable.git('for-each-ref', '--format=%(refname)', 'refs/heads/taskflow-ledger') === '')
+  taskflowService = await startService({ repository: await locateRepository(disposable.root) })
+  const created = await call(createRequest)
+  check('service.tool.create', created.ok && parse(created.data).data.taskId === 1)
+  check('service.tool.pipeline', pipelineOk('taskflow', createRequest, created))
+  const queryRequest = { action: 'service', input: JSON.stringify({ kind: 'query', query: { kind: 'status', taskId: 1, cursor: null, limit: 1 } }) }
+  const status = await call(queryRequest)
+  check('service.tool.status', status.ok && parse(status.data).data.title === 'DSH tool pipeline fixture' && pipelineOk('taskflow', queryRequest, status))
+  const serviceRequest = (kind, envelope) => ({ action: 'service', input: JSON.stringify({ kind, envelope }) })
+  const stamp = parse(status.data).data.stamp
+  const dispatchRequest = serviceRequest('dispatch', {
+    schemaVersion: 1, requestId: 'dsh-host-probe-design', expectedVersion: stamp,
+    command: { kind: 'assignment.transition', action: 'prepare', taskId: 1, role: 'design',
+      reviewerId: null, assignmentId: null, sessionRef: null, reason: null },
+  })
+  const dispatched = await call(dispatchRequest)
+  check('service.role.dispatch.pipeline', dispatched.ok && pipelineOk('taskflow', dispatchRequest, dispatched), dispatched.detail)
+  const boundSession = parse(dispatched.data).data.sessionRef.session
+  const child = { id: boundSession, session: { id: boundSession, preset: 'taskflow-design-r0p8' } }
+  const ackRequest = serviceRequest('command', {
+    schemaVersion: 1, requestId: 'dsh-host-probe-ack', expectedVersion: stamp,
+    command: { kind: 'assignment.transition', action: 'ack' },
+  })
+  const ack = await call(ackRequest, child)
+  check('service.role.ack.pipeline', ack.ok && pipelineOk('taskflow', ackRequest, ack), ack.detail)
+} finally {
+  services.workingDirectory = roleDirectory
+  if (taskflowService) await taskflowService.stop()
+  try { rmSync(disposable.root, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }) }
+  catch (error) { console.warn('Host probe retained its disposable fixture:', disposable.root, error.code) }
+}
 
 // defineTool compile (real ASAR compiler)
 const { defineTool } = await import('@deepseek-ai/dsh-tools')

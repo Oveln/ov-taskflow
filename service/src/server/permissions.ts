@@ -1,7 +1,8 @@
 import { spawnSync } from 'node:child_process'
 import { closeSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, toNamespacedPath } from 'node:path'
+import { z } from 'zod'
 
 import { reject } from '../domain/review.ts'
 
@@ -11,8 +12,8 @@ import { reject } from '../domain/review.ts'
  * the Git ledger anyway, while a wider directory could let it forge local authentication records.
  *
  * POSIX: owner-only 0700 directory and 0600 files.
- * Windows: the DACL is read with icacls (argv, file-backed stdio, no shell) and every ACE is parsed
- * into its concrete rights. Write-capable principals must be the current user, SYSTEM,
+ * Windows: .NET reads the DACL as numeric SID/mask records through file-backed UTF-8 JSON.
+ * Write-capable principals must be the current user, SYSTEM,
  * Administrators, or principals that can already write the explicit trusted project root. Any
  * unknown right, malformed ACE or unparsable entry fails closed (never silently cleared).
  */
@@ -124,13 +125,11 @@ let cachedIdentity: WindowsAclIdentity | null = null
 function windowsIdentity(): WindowsAclIdentity {
   if (cachedIdentity !== null) return cachedIdentity
   const user = runTool('whoami', ['/user'])
-  const name = runTool('whoami', [])
   const sid = /S-1-[0-9-]+/u.exec(user.stdout)?.[0]
-  const account = name.stdout.trim().split(/\r?\n/u).at(-1)?.trim() ?? ''
-  if (user.status !== 0 || name.status !== 0 || sid === undefined || account.length === 0) {
+  if (user.status !== 0 || sid === undefined) {
     reject('authorization_required', 'cannot establish the current Windows identity required for private capability storage')
   }
-  cachedIdentity = { name: account, sid }
+  cachedIdentity = { name: sid, sid }
   return cachedIdentity
 }
 
@@ -237,29 +236,67 @@ export function evaluateWindowsAcl(input: WindowsAclEvaluationInput): Permission
   if (root.error !== null) return { private: false, platform: 'windows', detail: 'cannot parse trusted-root ACL: ' + root.error }
   const directoryWriters = writePrincipalsFromAces(directory.aces)
   const rootWriters = writePrincipalsFromAces(root.aces)
+  return evaluateWindowsWriters(directoryWriters, rootWriters, input.identity)
+}
+
+function evaluateWindowsWriters(directoryWriters: Set<string>, rootWriters: Set<string>, identity: WindowsAclIdentity): PermissionAssessment {
   if (directoryWriters.size === 0) return { private: false, platform: 'windows', detail: 'the credential entry is not writable by the current user' }
   if (rootWriters.size === 0) return { private: false, platform: 'windows', detail: 'the trusted project root has no writable principal' }
   for (const principal of rootWriters) {
     if (BROAD_PRINCIPALS.has(principal)) return { private: false, platform: 'windows', detail: 'the trusted project root is writable by a broad group (' + principal + ')' }
   }
-  if (!directoryWriters.has(normalizePrincipal(input.identity.name)) && !directoryWriters.has(normalizePrincipal(input.identity.sid))) {
+  if (!directoryWriters.has(normalizePrincipal(identity.name)) && !directoryWriters.has(normalizePrincipal(identity.sid))) {
     return { private: false, platform: 'windows', detail: 'the current user cannot write the credential entry' }
   }
   for (const principal of directoryWriters) {
-    if (trustedWindowsPrincipal(principal, input.identity)) continue
+    if (trustedWindowsPrincipal(principal, identity)) continue
     if (rootWriters.has(principal)) continue
     return { private: false, platform: 'windows', detail: 'principal ' + principal + ' can write the credential store but cannot write the trusted project root' }
   }
   return { private: true, platform: 'windows', detail: 'write access is limited to this user, SYSTEM, Administrators and principals that already control the trusted project root' }
 }
 
+const sidSchema = z.string().regex(/^S-1-[0-9]+(?:-[0-9]+)+$/i)
+const accessRuleSchema = z.strictObject({ sid: sidSchema, mask: z.number().int().min(0).max(0xffffffff), deny: z.boolean() })
+const windowsSecuritySchema = z.strictObject({ sid: sidSchema, directory: z.array(accessRuleSchema), root: z.array(accessRuleSchema) })
+type WindowsSecurity = z.infer<typeof windowsSecuritySchema>
+
+/** Numeric masks avoid translated group names, footer text and console code pages. */
+export function evaluateWindowsSecurity(input: WindowsSecurity): PermissionAssessment {
+  const parsed = windowsSecuritySchema.safeParse(input)
+  if (!parsed.success) return { private: false, platform: 'windows', detail: 'invalid numeric ACL records' }
+  // File-specific rights, standard rights, ACCESS_SYSTEM_SECURITY, MAXIMUM_ALLOWED and generic rights.
+  const known = 0xf31f01ff, write = 0x520d0156
+  const writers = (rules: WindowsSecurity['directory']): Set<string> | null => {
+    if (rules.some(rule => (rule.mask & ~known) !== 0)) return null
+    return new Set(rules.filter(rule => !rule.deny && (rule.mask & write) !== 0).map(rule => normalizePrincipal(rule.sid)))
+  }
+  const directory = writers(parsed.data.directory), root = writers(parsed.data.root)
+  if (!directory || !root) return { private: false, platform: 'windows', detail: 'unknown numeric ACL right' }
+  return evaluateWindowsWriters(directory, root, { name: parsed.data.sid, sid: parsed.data.sid })
+}
+
 function windowsAssessment(path: string, trustedRoot: string | undefined): PermissionAssessment {
   if (trustedRoot === undefined) return { private: false, platform: 'windows', detail: 'a trusted project root is required to prove the Windows credential directory boundary' }
-  const directory = runTool('icacls', [path])
-  if (directory.status !== 0) return { private: false, platform: 'windows', detail: 'icacls could not read ' + path + ': ' + directory.stderr.trim() }
-  const root = runTool('icacls', [trustedRoot])
-  if (root.status !== 0) return { private: false, platform: 'windows', detail: 'icacls could not read the trusted project root: ' + root.stderr.trim() }
-  return evaluateWindowsAcl({ directoryPath: path, directoryAcl: directory.stdout, rootPath: trustedRoot, rootAcl: root.stdout, identity: windowsIdentity() })
+  // Windows PowerShell's .NET Framework security APIs require an extended path
+  // for files beyond MAX_PATH. Keep both sides of the ACL comparison canonical.
+  const paths = Buffer.from(JSON.stringify([toNamespacedPath(path), toNamespacedPath(trustedRoot)]), 'utf8').toString('base64')
+  const script = `$ErrorActionPreference='Stop'
+[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
+$paths=ConvertFrom-Json ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${paths}')))
+function Read-Rules([string]$literalPath) {
+  $acl=if([IO.Directory]::Exists($literalPath)){[IO.Directory]::GetAccessControl($literalPath)}else{[IO.File]::GetAccessControl($literalPath)}
+  foreach($rule in $acl.Access) {
+    [pscustomobject]@{sid=$rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value;mask=([long]$rule.FileSystemRights -band 4294967295);deny=($rule.AccessControlType -eq 'Deny')}
+  }
+}
+$result=[pscustomobject]@{sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value;directory=@(Read-Rules $paths[0]);root=@(Read-Rules $paths[1])}
+[Console]::Out.Write(($result | ConvertTo-Json -Depth 6 -Compress))`
+  const output = runTool('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')])
+  if (output.status !== 0) return { private: false, platform: 'windows', detail: 'cannot read numeric ACL records' }
+  const parsed = windowsSecuritySchema.safeParse(JSON.parse(output.stdout.replace(/^\uFEFF/, '')))
+  if (!parsed.success) return { private: false, platform: 'windows', detail: 'cannot parse numeric ACL records' }
+  return evaluateWindowsSecurity(parsed.data)
 }
 
 function assess(path: string, directory: boolean, options: PermissionOptions): PermissionAssessment {
@@ -299,7 +336,7 @@ export function ensurePrivateDirectory(directory: string, options: PermissionOpt
     if (process.platform === 'win32') {
       // Best effort; if the host denies ACL changes the inherited DACL is verified below.
       const identity = windowsIdentity()
-      runTool('icacls', [directory, '/inheritance:r', '/grant:r', identity.name + ':(OI)(CI)F'])
+      runTool('icacls', [directory, '/inheritance:r', '/grant:r', '*' + identity.sid + ':(OI)(CI)F'])
     }
   }
   const assessment = assessDirectoryPermissions(directory, options)

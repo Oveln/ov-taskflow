@@ -6,6 +6,9 @@ import { join } from 'node:path'
 import { main, runDoctor } from '../src/cli/main.ts'
 import type { CliIO, ToolchainProbe } from '../src/cli/main.ts'
 import { repoFixture } from './helpers.ts'
+import { config } from './local-fixture.ts'
+import { GitProjectStore } from '../src/infrastructure/git/store.ts'
+import { locateRepository } from '../src/infrastructure/git/repository.ts'
 
 function recorder(): { io: CliIO; out: string[]; err: string[] } {
   const out: string[] = []
@@ -13,15 +16,25 @@ function recorder(): { io: CliIO; out: string[]; err: string[] } {
   return { io: { out: (line: string) => out.push(line), err: (line: string) => err.push(line) }, out, err }
 }
 
-test('reports_unimplemented_commands_as_explicit_errors', async () => {
-  const cases = [['serve'], ['mcp', '--repo', '.']]
-  for (const argv of cases) {
-    const r = recorder()
-    const code = await main(argv, r.io)
-    assert.equal(code, 1, `expected failure exit for ${argv.join(' ')}`)
-    assert.match(r.err.join('\n'), /not implemented/i)
-    assert.deepEqual(r.out, [], `unimplemented ${argv.join(' ')} must not print a success projection`)
-  }
+test('init loads a validated remote workflow policy from a JSON file', async t => {
+  const fixture = await repoFixture(t), policyFile = join(fixture.root, 'workflow.json')
+  const args = ['init', '--repo', fixture.root, '--backend', 'github', '--owner', 'Owner', '--repository', 'Project', '--workflow-config', policyFile]
+  fixture.write('workflow.json', JSON.stringify({ ...config.workflow, nativeMerge: { method: 'invalid', targetGuard: 'refresh-only' } }))
+  assert.equal(await main(args, recorder().io), 1)
+  assert.equal(fixture.git(['for-each-ref', '--format=%(refname)', 'refs/heads/ov-taskflow']), '')
+  const policy = { ...config.workflow, nativeMerge: { method: 'merge', targetGuard: 'refresh-only' } }
+  fixture.write('workflow.json', JSON.stringify(policy))
+  const output = recorder()
+  assert.equal(await main(args, output.io), 0, output.err.join('\n'))
+  const store = await GitProjectStore.open(await locateRepository(fixture.root))
+  assert.deepEqual((await store.read()).config.workflow, policy)
+})
+
+test('mcp_refuses_invalid_options_without_writing_protocol_output', async () => {
+  const r = recorder()
+  assert.equal(await main(['mcp', '--token', 'credential-must-not-be-an-argument'], r.io), 1)
+  assert.match(r.err.join('\n'), /invalid_request/)
+  assert.deepEqual(r.out, [])
 })
 
 test('migration_is_explicitly_unsupported', async () => {
@@ -57,7 +70,7 @@ test('transfer_and_recover_cli_round_trip', async t => {
   assert.equal(JSON.parse(before.out.at(-1)!).status, 'ready')
 
   const accepted = recorder()
-  assert.equal(await main(['transfer', '--accept', manifestPath, '--repo', f.root], accepted.io), 0)
+  assert.equal(await main(['transfer', '--accept', manifestPath, '--repo', f.root], accepted.io), 0, accepted.err.join('\n'))
   assert.equal(JSON.parse(accepted.out.at(-1)!).status, 'accepted')
 
   const after = recorder()

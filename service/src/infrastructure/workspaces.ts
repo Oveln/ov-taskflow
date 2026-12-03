@@ -1,18 +1,18 @@
-import { mkdir, open, readFile, realpath, rename, rm, lstat } from 'node:fs/promises'
+import { mkdir, open, readFile, readdir, realpath, rename, rm, lstat } from 'node:fs/promises'
 import { dirname, join, relative, resolve, isAbsolute } from 'node:path'
 import { z } from 'zod'
-import type { GitProjectStore, RepositoryIdentity } from '../contracts/backend.ts'
+import type { GitProjectStore, ProjectSnapshot, RepositoryIdentity } from '../contracts/backend.ts'
 import type { AttachWorkspace, Clock, IdSource, VerifiedWorkspace, WorkspaceAction, WorkspacePort } from '../contracts/commands.ts'
 import { attachWorkspaceSchema, workspaceActionSchema } from '../contracts/commands.ts'
 import type { ActorContext, VersionStamp } from '../contracts/model.ts'
 import { actorContextSchema } from '../contracts/model.ts'
 import { digest, own, reject, stampMatches } from '../domain/review.ts'
 import { currentStamp, factsFromSnapshot } from '../domain/workflow.ts'
-import { locateRepository } from './git/repository.ts'
+import { locateRepository, needsSeparateCheckout } from './git/repository.ts'
 import { git, runGit } from './git/runner.ts'
 import { readLocalWriter } from './git/store.ts'
 
-export interface WorkspaceDeps { repository: RepositoryIdentity; store: GitProjectStore; clock: Clock; ids: IdSource }
+export interface WorkspaceDeps { repository: RepositoryIdentity; store: GitProjectStore; clock: Clock; ids: IdSource; nativeView?: (snapshot: ProjectSnapshot, taskId: number) => Promise<ProjectSnapshot> }
 const registrationSchema = z.strictObject({
   schemaVersion: z.literal(1), action: workspaceActionSchema, projectId: z.string(), writerId: z.string(),
   nonce: z.string(), createdAt: z.string(), state: z.enum(['planned', 'created']),
@@ -51,8 +51,9 @@ export class WorkspaceManager implements WorkspacePort {
     try { return await fn() } finally { await handle.close(); await rm(this.paths(id).lock) }
   }
   private async validate(action: WorkspaceAction, intent: boolean): Promise<{ projectId: string; writerId: string }> {
-    const snapshot = await this.deps.store.read()
+    let snapshot = await this.deps.store.read()
     if (await readLocalWriter(this.deps.repository) !== snapshot.project.writerId) reject('authorization_required', 'workspace mutation/use requires the active local writer')
+    if (this.deps.nativeView && own(snapshot.managedNativeTasks ?? {}, String(action.payload.taskId))) snapshot = await this.deps.nativeView(snapshot, action.payload.taskId)
     const task = own(snapshot.localTasks, String(action.payload.taskId)), workflow = task && own(snapshot.workflows, task.taskKey)
     if (!task || !workflow || task.taskKey !== action.payload.taskKey) reject('stale_version', 'workspace task ownership does not match')
     const current = currentStamp(task, factsFromSnapshot(snapshot, task, workflow))
@@ -76,7 +77,7 @@ export class WorkspaceManager implements WorkspacePort {
   private owner(record: Registration): string { return JSON.stringify({ workspaceId: record.action.payload.workspaceId, taskKey: record.action.payload.taskKey, taskId: record.action.payload.taskId, role: record.action.payload.role, projectId: record.projectId, writerId: record.writerId, nonce: record.nonce }) }
   private branch(record: Registration): string | null { return record.action.payload.role === 'implement' ? 'ov-taskflow-tasks/' + record.action.payload.taskKey : null }
   private fixedHead(action: WorkspaceAction): string { return (action.payload.role === 'design' || action.payload.role === 'implement' ? action.stamp.baseOid : action.stamp.head)! }
-  private async inspect(record: Registration, stamp: VersionStamp): Promise<VerifiedWorkspace> {
+  private async inspect(record: Registration, stamp: VersionStamp, prepare = false): Promise<VerifiedWorkspace> {
     const action = record.action, id = action.payload.workspaceId
     const currentAction = { ...action, stamp }
     const owner = await this.validate(currentAction, false)
@@ -102,6 +103,16 @@ export class WorkspaceManager implements WorkspacePort {
     const ancestor = await runGit(cwd, ['merge-base', '--is-ancestor', action.stamp.baseOid!, head])
     if (ancestor.status === 1) reject('workspace_conflict', 'workspace HEAD does not descend from its frozen base')
     if (ancestor.status !== 0) throw new Error('workspace_ancestry_failed')
+    if (prepare && record.state === 'planned' && needsSeparateCheckout(cwd) && !await exists(join(identity.gitDir, 'index'))) {
+      const entries = await readdir(cwd)
+      if (head !== this.fixedHead(action) || entries.length !== 1 || entries[0] !== '.git') {
+        reject('workspace_conflict', 'unpopulated workspace has unexpected content or HEAD')
+      }
+      // Git discovers the verified gitfile from cwd. Merge mode protects untracked files
+      // even if one appears between the directory check and the checkout.
+      const checkout = await runGit(cwd, ['-c', 'core.longpaths=true', '-c', 'core.autocrlf=false', 'read-tree', '-m', '-u', head])
+      if (checkout.status !== 0) reject('workspace_conflict', 'Git could not populate the reserved workspace')
+    }
     if ((await git(cwd, ['status', '--porcelain=v1', '--untracked-files=all'])).length) reject('workspace_dirty', 'workspace has uncommitted files; preserve them and resolve explicitly')
     // A persisted local registration is authoritative for both planned and created areas.
     // Repair its derived marker only after all path, Git, version and cleanliness checks pass.
@@ -156,12 +167,16 @@ export class WorkspaceManager implements WorkspacePort {
         if (branch !== null && (await runGit(this.deps.repository.worktree, ['show-ref', '--verify', '--quiet', 'refs/heads/' + branch])).status === 0) reject('continuation_unavailable', 'implement branch already exists without its original workspace')
         const frozen = await runGit(this.deps.repository.worktree, ['cat-file', '-e', this.fixedHead(action) + '^{commit}'])
         if (frozen.status !== 0) reject('stale_version', 'frozen workspace commit is unavailable')
-        const args = ['-c', 'core.autocrlf=false', 'worktree', 'add', '--lock']
+        const { commonDir, worktree } = this.deps.repository
+        const separate = needsSeparateCheckout(cwd)
+        const args = separate ? ['--git-dir=.'] : []
+        args.push('-c', 'core.autocrlf=false', 'worktree', 'add', '--lock')
+        if (separate) args.push('--no-checkout')
         if (branch === null) args.push('--detach'); else args.push('-b', branch)
-        args.push(cwd, this.fixedHead(action))
-        await git(this.deps.repository.worktree, args)
+        args.push(separate ? relative(commonDir, cwd) : cwd, this.fixedHead(action))
+        await git(separate ? commonDir : worktree, args)
       }
-      const workspace = await this.inspect(record, action.stamp)
+      const workspace = await this.inspect(record, action.stamp, true)
       record.state = 'created'; record.action = action
       await this.save(record)
       return workspace

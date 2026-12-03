@@ -2,12 +2,31 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import type { TestContext } from 'node:test'
 import type { Command, CommandEnvelope } from '../src/contracts/commands.ts'
-import { commandResultSchema } from '../src/contracts/commands.ts'
+import { commandResultSchema, queryResultSchema } from '../src/contracts/commands.ts'
 import { createApplication } from '../src/application/service.ts'
 import { GitProjectStore, initializeProject } from '../src/infrastructure/git/store.ts'
 import { locateRepository } from '../src/infrastructure/git/repository.ts'
 import { actor, config, createEnvelope } from './local-fixture.ts'
 import { repoFixture, scenario, unwrap } from './helpers.ts'
+import { projectQuery } from '../src/application/query.ts'
+
+test('evidence_pages_preserve_version_markers_and_task_scope_without_mutations', () => {
+  const f = scenario({ policy: { designRequired: true, reviewers: [{ id: 'behavior', focus: 'requirements' }, { id: 'quality', focus: 'code' }] } }), before = structuredClone(f.snapshot)
+  const first = unwrap<{ items: { id: string; current: boolean }[]; cursor: string | null }>(projectQuery(f.snapshot, { kind: 'evidence', taskId: 1, section: 'reviews', cursor: null, limit: 1 }, f.lead))
+  assert.equal(first.items.length, 1)
+  assert.equal(first.items[0]!.current, true)
+  assert.equal(first.cursor, '1')
+  const next = unwrap<{ items: { id: string }[]; cursor: string | null }>(projectQuery(f.snapshot, { kind: 'evidence', taskId: 1, section: 'reviews', cursor: first.cursor, limit: 1 }, f.lead))
+  assert.notEqual(next.items[0]!.id, first.items[0]!.id)
+  assert.equal(next.cursor, null)
+  const design = unwrap<{ items: { current: boolean }[] }>(projectQuery(f.snapshot, { kind: 'evidence', taskId: 1, section: 'designs', cursor: null, limit: 1 }, f.lead))
+  assert.equal(design.items[0]!.current, true)
+  const denied = projectQuery(f.snapshot, { kind: 'evidence', taskId: 1, section: 'checks', cursor: null, limit: 1 }, { ...f.implementer, scopes: ['task:2'] })
+  assert.equal(denied.ok, false)
+  if (!denied.ok) assert.equal(denied.error.code, 'authorization_required')
+  assert.equal(projectQuery(f.snapshot, { kind: 'evidence', taskId: 1, section: 'checks', cursor: '-1', limit: 1 }, f.lead).ok, false)
+  assert.deepEqual(f.snapshot, before)
+})
 
 async function setup(t: TestContext) {
   const repo = await repoFixture(t), identity = await locateRepository(repo.root)
@@ -23,6 +42,44 @@ async function setup(t: TestContext) {
   }
   return { repo, store, app, call, now }
 }
+
+test('task_listing_is_bounded_scoped_and_read_only_and_operation_lookup_checks_ownership', async t => {
+  const f = await setup(t)
+  const first = unwrap<{ operationId: string }>(await f.app.execute(createEnvelope('task-one', 'first'), actor))
+  await f.app.execute(createEnvelope('task-two', 'second'), actor)
+  const before = await f.store.read()
+  const page = await f.app.query({ kind: 'tasks', cursor: null, limit: 1 }, actor)
+  assert.ok(queryResultSchema.safeParse(page).success)
+  const data = unwrap<{ items: { data: { taskId: number } }[]; cursor: string; omittedCount: number }>(page)
+  assert.equal(data.items[0]!.data.taskId, 1)
+  assert.equal(data.cursor, '1')
+  assert.equal(data.omittedCount, 1)
+  const second = unwrap<{ items: { data: { taskId: number } }[]; cursor: null }>(await f.app.query({ kind: 'tasks', cursor: data.cursor, limit: 1 }, actor))
+  assert.equal(second.items[0]!.data.taskId, 2)
+  assert.equal(second.cursor, null)
+  const scoped = unwrap<{ items: { data: { taskId: number } }[] }>(await f.app.query({ kind: 'tasks', cursor: null, limit: 10 }, { ...actor, scopes: ['task:2'] }))
+  assert.deepEqual(scoped.items.map(item => item.data.taskId), [2])
+  assert.equal((await f.app.query({ kind: 'tasks', cursor: '01', limit: 1 }, actor)).ok, false)
+  const operation = await f.app.query({ kind: 'operation', taskId: 1, operationId: first.operationId }, actor)
+  assert.ok(queryResultSchema.safeParse(operation).success)
+  assert.equal(unwrap<{ state: string }>(operation).state, 'confirmed')
+  const wrongTask = await f.app.query({ kind: 'operation', taskId: 2, operationId: first.operationId }, actor)
+  assert.equal(wrongTask.ok, false)
+  if (!wrongTask.ok) assert.equal(wrongTask.error.code, 'not_found')
+  const denied = await f.app.query({ kind: 'operation', taskId: 1, operationId: first.operationId }, { ...actor, scopes: ['task:2'] })
+  assert.equal(denied.ok, false)
+  if (!denied.ok) assert.equal(denied.error.code, 'authorization_required')
+  const role = { ...actor, role: 'implement' as const, assignmentId: 'implementer-task-2', scopes: ['project:' + before.project.projectId, 'task:2'] }
+  const roleTasks = unwrap<{ items: { data: { taskId: number } }[] }>(await f.app.query({ kind: 'tasks', cursor: null, limit: 10 }, role))
+  assert.deepEqual(roleTasks.items.map(item => item.data.taskId), [2])
+  for (const kind of ['status', 'events', 'artifacts', 'diff'] as const) {
+    const query = kind === 'diff' ? { kind, taskId: 1, revisionId: null, cursor: null, limit: 1 } : { kind, taskId: 1, cursor: null, limit: 1 }
+    const crossTask = await f.app.query(query, role)
+    assert.equal(crossTask.ok, false)
+    if (!crossTask.ok) assert.equal(crossTask.error.code, 'authorization_required')
+  }
+  assert.equal((await f.store.read()).tip, before.tip)
+})
 
 test('application_injects_clock_ids_and_commits_task_and_workflow_stamp_together', async t => {
   const f = await setup(t)

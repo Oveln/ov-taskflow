@@ -1,0 +1,1055 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "result": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "ok": {
+              "type": "boolean",
+              "const": true
+            },
+            "data": {
+              "$ref": "#/$defs/__schema0"
+            },
+            "projection": {
+              "type": "object",
+              "properties": {
+                "projectId": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "taskId": {
+                  "anyOf": [
+                    {
+                      "type": "integer",
+                      "exclusiveMinimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "taskVersion": {
+                  "anyOf": [
+                    {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "configRevision": {
+                  "anyOf": [
+                    {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "nativeState": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "enum": [
+                        "open",
+                        "closed"
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "workflowPhase": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "enum": [
+                        "awaiting_design",
+                        "awaiting_design_decision",
+                        "implement",
+                        "review",
+                        "changes_requested",
+                        "checks",
+                        "ready",
+                        "awaiting_acceptance_material",
+                        "awaiting_acceptance",
+                        "merge_pending",
+                        "delivered"
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "freshness": {
+                  "type": "object",
+                  "properties": {
+                    "source": {
+                      "type": "string",
+                      "enum": [
+                        "local",
+                        "remote",
+                        "cache"
+                      ]
+                    },
+                    "fetchedAt": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "format": "date-time",
+                          "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "stale": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "source",
+                    "fetchedAt",
+                    "stale"
+                  ],
+                  "additionalProperties": false
+                },
+                "waitingFor": {
+                  "type": "string",
+                  "enum": [
+                    "none",
+                    "harness_dispatch",
+                    "user_decision",
+                    "user_acceptance",
+                    "external",
+                    "operation_uncertain"
+                  ]
+                },
+                "blockers": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "code": {
+                        "type": "string",
+                        "enum": [
+                          "paused",
+                          "stopped",
+                          "conflict",
+                          "capability_missing",
+                          "agent_unavailable",
+                          "continuation_unavailable",
+                          "external_change",
+                          "uncertain_operation",
+                          "missing_evidence",
+                          "needs_publish",
+                          "needs_target_worktree",
+                          "needs_manual_merge",
+                          "needs_issue_close",
+                          "closed_externally"
+                        ]
+                      },
+                      "detail": {
+                        "type": "string",
+                        "minLength": 1
+                      }
+                    },
+                    "required": [
+                      "code",
+                      "detail"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "needsDecision": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "requestId": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "kind": {
+                        "type": "string",
+                        "enum": [
+                          "design",
+                          "acceptance",
+                          "merge"
+                        ]
+                      },
+                      "reason": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "mergeTarget": {
+                        "type": "object",
+                        "properties": {
+                          "targetRef": {
+                            "type": "string",
+                            "minLength": 1
+                          },
+                          "baseOid": {
+                            "type": "string",
+                            "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+                          },
+                          "worktreeId": {
+                            "type": "string",
+                            "pattern": "^[0-9a-f]{64}$"
+                          }
+                        },
+                        "required": [
+                          "targetRef",
+                          "baseOid",
+                          "worktreeId"
+                        ],
+                        "additionalProperties": false
+                      },
+                      "nativeMergeTarget": {
+                        "type": "object",
+                        "properties": {
+                          "method": {
+                            "type": "string",
+                            "enum": [
+                              "merge",
+                              "squash"
+                            ]
+                          },
+                          "targetGuard": {
+                            "type": "string",
+                            "enum": [
+                              "atomic",
+                              "refresh-only"
+                            ]
+                          },
+                          "ref": {
+                            "type": "object",
+                            "properties": {
+                              "type": {
+                                "type": "string",
+                                "enum": [
+                                  "local",
+                                  "github",
+                                  "forgejo"
+                                ]
+                              },
+                              "instance": {
+                                "type": "string",
+                                "minLength": 1
+                              },
+                              "project": {
+                                "type": "string",
+                                "minLength": 1
+                              },
+                              "objectType": {
+                                "type": "string",
+                                "enum": [
+                                  "issue",
+                                  "pr"
+                                ]
+                              },
+                              "nativeId": {
+                                "type": "string",
+                                "minLength": 1
+                              },
+                              "nativeNumber": {
+                                "type": "integer",
+                                "exclusiveMinimum": 0,
+                                "maximum": 9007199254740991
+                              }
+                            },
+                            "required": [
+                              "type",
+                              "instance",
+                              "project",
+                              "objectType",
+                              "nativeId"
+                            ],
+                            "additionalProperties": false
+                          },
+                          "source": {
+                            "type": "object",
+                            "properties": {
+                              "repository": {
+                                "type": "object",
+                                "properties": {
+                                  "type": {
+                                    "type": "string",
+                                    "enum": [
+                                      "local",
+                                      "github",
+                                      "forgejo"
+                                    ]
+                                  },
+                                  "instance": {
+                                    "type": "string",
+                                    "minLength": 1
+                                  },
+                                  "project": {
+                                    "type": "string",
+                                    "minLength": 1
+                                  },
+                                  "nativeId": {
+                                    "type": "string",
+                                    "minLength": 1
+                                  }
+                                },
+                                "required": [
+                                  "type",
+                                  "instance",
+                                  "project",
+                                  "nativeId"
+                                ],
+                                "additionalProperties": false
+                              },
+                              "ref": {
+                                "type": "string",
+                                "minLength": 1
+                              },
+                              "oid": {
+                                "type": "string",
+                                "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+                              }
+                            },
+                            "required": [
+                              "repository",
+                              "ref",
+                              "oid"
+                            ],
+                            "additionalProperties": false
+                          },
+                          "target": {
+                            "type": "object",
+                            "properties": {
+                              "repository": {
+                                "type": "object",
+                                "properties": {
+                                  "type": {
+                                    "type": "string",
+                                    "enum": [
+                                      "local",
+                                      "github",
+                                      "forgejo"
+                                    ]
+                                  },
+                                  "instance": {
+                                    "type": "string",
+                                    "minLength": 1
+                                  },
+                                  "project": {
+                                    "type": "string",
+                                    "minLength": 1
+                                  },
+                                  "nativeId": {
+                                    "type": "string",
+                                    "minLength": 1
+                                  }
+                                },
+                                "required": [
+                                  "type",
+                                  "instance",
+                                  "project",
+                                  "nativeId"
+                                ],
+                                "additionalProperties": false
+                              },
+                              "ref": {
+                                "type": "string",
+                                "minLength": 1
+                              },
+                              "oid": {
+                                "type": "string",
+                                "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+                              }
+                            },
+                            "required": [
+                              "repository",
+                              "ref",
+                              "oid"
+                            ],
+                            "additionalProperties": false
+                          }
+                        },
+                        "required": [
+                          "method",
+                          "targetGuard",
+                          "ref",
+                          "source",
+                          "target"
+                        ],
+                        "additionalProperties": false
+                      },
+                      "nativeMergeTargetHash": {
+                        "type": "string",
+                        "pattern": "^[0-9a-f]{64}$"
+                      }
+                    },
+                    "required": [
+                      "requestId",
+                      "kind",
+                      "reason"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "nextActions": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "actionId": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "kind": {
+                        "type": "string",
+                        "enum": [
+                          "dispatch_assignment",
+                          "prepare_workspace",
+                          "run_checks",
+                          "publish_delivery",
+                          "request_decision",
+                          "merge_delivery",
+                          "create_native_issue",
+                          "update_native_issue",
+                          "close_native_issue",
+                          "sync_native",
+                          "cleanup_workspace",
+                          "notify_user"
+                        ]
+                      },
+                      "label": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "minLength": 1
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      }
+                    },
+                    "required": [
+                      "actionId",
+                      "kind",
+                      "label"
+                    ],
+                    "additionalProperties": false
+                  }
+                }
+              },
+              "required": [
+                "projectId",
+                "taskId",
+                "taskVersion",
+                "configRevision",
+                "nativeState",
+                "workflowPhase",
+                "freshness",
+                "waitingFor",
+                "blockers",
+                "needsDecision",
+                "nextActions"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "ok",
+            "data",
+            "projection"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "ok": {
+              "type": "boolean",
+              "const": false
+            },
+            "error": {
+              "type": "object",
+              "properties": {
+                "code": {
+                  "type": "string",
+                  "enum": [
+                    "invalid_request",
+                    "invalid_config",
+                    "stale_version",
+                    "remote_conflict",
+                    "operation_uncertain",
+                    "capability_missing",
+                    "service_unavailable",
+                    "needs_init",
+                    "authorization_required",
+                    "request_digest_mismatch",
+                    "not_found",
+                    "unsupported_command",
+                    "internal_error",
+                    "continuation_unavailable",
+                    "workspace_conflict",
+                    "workspace_dirty"
+                  ]
+                },
+                "message": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "detail": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/__schema0"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "code",
+                "message",
+                "detail"
+              ],
+              "additionalProperties": false
+            },
+            "projection": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "projectId": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "taskId": {
+                      "anyOf": [
+                        {
+                          "type": "integer",
+                          "exclusiveMinimum": 0,
+                          "maximum": 9007199254740991
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "taskVersion": {
+                      "anyOf": [
+                        {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 9007199254740991
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "configRevision": {
+                      "anyOf": [
+                        {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 9007199254740991
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "nativeState": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "enum": [
+                            "open",
+                            "closed"
+                          ]
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "workflowPhase": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "enum": [
+                            "awaiting_design",
+                            "awaiting_design_decision",
+                            "implement",
+                            "review",
+                            "changes_requested",
+                            "checks",
+                            "ready",
+                            "awaiting_acceptance_material",
+                            "awaiting_acceptance",
+                            "merge_pending",
+                            "delivered"
+                          ]
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "freshness": {
+                      "type": "object",
+                      "properties": {
+                        "source": {
+                          "type": "string",
+                          "enum": [
+                            "local",
+                            "remote",
+                            "cache"
+                          ]
+                        },
+                        "fetchedAt": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "format": "date-time",
+                              "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "stale": {
+                          "type": "boolean"
+                        }
+                      },
+                      "required": [
+                        "source",
+                        "fetchedAt",
+                        "stale"
+                      ],
+                      "additionalProperties": false
+                    },
+                    "waitingFor": {
+                      "type": "string",
+                      "enum": [
+                        "none",
+                        "harness_dispatch",
+                        "user_decision",
+                        "user_acceptance",
+                        "external",
+                        "operation_uncertain"
+                      ]
+                    },
+                    "blockers": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "code": {
+                            "type": "string",
+                            "enum": [
+                              "paused",
+                              "stopped",
+                              "conflict",
+                              "capability_missing",
+                              "agent_unavailable",
+                              "continuation_unavailable",
+                              "external_change",
+                              "uncertain_operation",
+                              "missing_evidence",
+                              "needs_publish",
+                              "needs_target_worktree",
+                              "needs_manual_merge",
+                              "needs_issue_close",
+                              "closed_externally"
+                            ]
+                          },
+                          "detail": {
+                            "type": "string",
+                            "minLength": 1
+                          }
+                        },
+                        "required": [
+                          "code",
+                          "detail"
+                        ],
+                        "additionalProperties": false
+                      }
+                    },
+                    "needsDecision": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "requestId": {
+                            "type": "string",
+                            "minLength": 1
+                          },
+                          "kind": {
+                            "type": "string",
+                            "enum": [
+                              "design",
+                              "acceptance",
+                              "merge"
+                            ]
+                          },
+                          "reason": {
+                            "type": "string",
+                            "minLength": 1
+                          },
+                          "mergeTarget": {
+                            "type": "object",
+                            "properties": {
+                              "targetRef": {
+                                "type": "string",
+                                "minLength": 1
+                              },
+                              "baseOid": {
+                                "type": "string",
+                                "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+                              },
+                              "worktreeId": {
+                                "type": "string",
+                                "pattern": "^[0-9a-f]{64}$"
+                              }
+                            },
+                            "required": [
+                              "targetRef",
+                              "baseOid",
+                              "worktreeId"
+                            ],
+                            "additionalProperties": false
+                          },
+                          "nativeMergeTarget": {
+                            "type": "object",
+                            "properties": {
+                              "method": {
+                                "type": "string",
+                                "enum": [
+                                  "merge",
+                                  "squash"
+                                ]
+                              },
+                              "targetGuard": {
+                                "type": "string",
+                                "enum": [
+                                  "atomic",
+                                  "refresh-only"
+                                ]
+                              },
+                              "ref": {
+                                "type": "object",
+                                "properties": {
+                                  "type": {
+                                    "type": "string",
+                                    "enum": [
+                                      "local",
+                                      "github",
+                                      "forgejo"
+                                    ]
+                                  },
+                                  "instance": {
+                                    "type": "string",
+                                    "minLength": 1
+                                  },
+                                  "project": {
+                                    "type": "string",
+                                    "minLength": 1
+                                  },
+                                  "objectType": {
+                                    "type": "string",
+                                    "enum": [
+                                      "issue",
+                                      "pr"
+                                    ]
+                                  },
+                                  "nativeId": {
+                                    "type": "string",
+                                    "minLength": 1
+                                  },
+                                  "nativeNumber": {
+                                    "type": "integer",
+                                    "exclusiveMinimum": 0,
+                                    "maximum": 9007199254740991
+                                  }
+                                },
+                                "required": [
+                                  "type",
+                                  "instance",
+                                  "project",
+                                  "objectType",
+                                  "nativeId"
+                                ],
+                                "additionalProperties": false
+                              },
+                              "source": {
+                                "type": "object",
+                                "properties": {
+                                  "repository": {
+                                    "type": "object",
+                                    "properties": {
+                                      "type": {
+                                        "type": "string",
+                                        "enum": [
+                                          "local",
+                                          "github",
+                                          "forgejo"
+                                        ]
+                                      },
+                                      "instance": {
+                                        "type": "string",
+                                        "minLength": 1
+                                      },
+                                      "project": {
+                                        "type": "string",
+                                        "minLength": 1
+                                      },
+                                      "nativeId": {
+                                        "type": "string",
+                                        "minLength": 1
+                                      }
+                                    },
+                                    "required": [
+                                      "type",
+                                      "instance",
+                                      "project",
+                                      "nativeId"
+                                    ],
+                                    "additionalProperties": false
+                                  },
+                                  "ref": {
+                                    "type": "string",
+                                    "minLength": 1
+                                  },
+                                  "oid": {
+                                    "type": "string",
+                                    "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+                                  }
+                                },
+                                "required": [
+                                  "repository",
+                                  "ref",
+                                  "oid"
+                                ],
+                                "additionalProperties": false
+                              },
+                              "target": {
+                                "type": "object",
+                                "properties": {
+                                  "repository": {
+                                    "type": "object",
+                                    "properties": {
+                                      "type": {
+                                        "type": "string",
+                                        "enum": [
+                                          "local",
+                                          "github",
+                                          "forgejo"
+                                        ]
+                                      },
+                                      "instance": {
+                                        "type": "string",
+                                        "minLength": 1
+                                      },
+                                      "project": {
+                                        "type": "string",
+                                        "minLength": 1
+                                      },
+                                      "nativeId": {
+                                        "type": "string",
+                                        "minLength": 1
+                                      }
+                                    },
+                                    "required": [
+                                      "type",
+                                      "instance",
+                                      "project",
+                                      "nativeId"
+                                    ],
+                                    "additionalProperties": false
+                                  },
+                                  "ref": {
+                                    "type": "string",
+                                    "minLength": 1
+                                  },
+                                  "oid": {
+                                    "type": "string",
+                                    "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+                                  }
+                                },
+                                "required": [
+                                  "repository",
+                                  "ref",
+                                  "oid"
+                                ],
+                                "additionalProperties": false
+                              }
+                            },
+                            "required": [
+                              "method",
+                              "targetGuard",
+                              "ref",
+                              "source",
+                              "target"
+                            ],
+                            "additionalProperties": false
+                          },
+                          "nativeMergeTargetHash": {
+                            "type": "string",
+                            "pattern": "^[0-9a-f]{64}$"
+                          }
+                        },
+                        "required": [
+                          "requestId",
+                          "kind",
+                          "reason"
+                        ],
+                        "additionalProperties": false
+                      }
+                    },
+                    "nextActions": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "actionId": {
+                            "type": "string",
+                            "minLength": 1
+                          },
+                          "kind": {
+                            "type": "string",
+                            "enum": [
+                              "dispatch_assignment",
+                              "prepare_workspace",
+                              "run_checks",
+                              "publish_delivery",
+                              "request_decision",
+                              "merge_delivery",
+                              "create_native_issue",
+                              "update_native_issue",
+                              "close_native_issue",
+                              "sync_native",
+                              "cleanup_workspace",
+                              "notify_user"
+                            ]
+                          },
+                          "label": {
+                            "anyOf": [
+                              {
+                                "type": "string",
+                                "minLength": 1
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          }
+                        },
+                        "required": [
+                          "actionId",
+                          "kind",
+                          "label"
+                        ],
+                        "additionalProperties": false
+                      }
+                    }
+                  },
+                  "required": [
+                    "projectId",
+                    "taskId",
+                    "taskVersion",
+                    "configRevision",
+                    "nativeState",
+                    "workflowPhase",
+                    "freshness",
+                    "waitingFor",
+                    "blockers",
+                    "needsDecision",
+                    "nextActions"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "ok",
+            "error",
+            "projection"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    }
+  },
+  "required": [
+    "result"
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "__schema0": {
+      "anyOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "number"
+        },
+        {
+          "type": "string"
+        },
+        {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/__schema0"
+          }
+        },
+        {
+          "type": "object",
+          "propertyNames": {
+            "type": "string"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/__schema0"
+          }
+        }
+      ]
+    }
+  }
+}

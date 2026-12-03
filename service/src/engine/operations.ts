@@ -1,25 +1,87 @@
 import type { GitProjectStore, OperationExecutor, ProjectSnapshot } from '../contracts/backend.ts'
+import { nativeIssueCreationSchema, nativeIssueUpdateSchema } from '../contracts/backend.ts'
 import type { Clock, CommandEnvelope, IdSource } from '../contracts/commands.ts'
 import { commandEnvelopeSchema } from '../contracts/commands.ts'
-import type { ActorContext, ExternalOutcome, Operation, Role, Task, Transition, VersionStamp, JsonValue } from '../contracts/model.ts'
+import type { ActorContext, ExternalOutcome, Oid, Operation, Role, Task, Transition, VersionStamp, JsonValue } from '../contracts/model.ts'
 import { actorContextSchema, externalOutcomeSchema, operationSchema, roleSchema, taskSchema, transitionSchema, workflowStateSchema } from '../contracts/model.ts'
-import { BusinessError, digest, own, put, reject } from '../domain/review.ts'
+import { BusinessError, digest, own, put, reject, stampMatches } from '../domain/review.ts'
 import { currentStamp, factsFromSnapshot } from '../domain/workflow.ts'
 import { projectQuery } from '../application/query.ts'
+import { noEffectProven, nonTerminal, requiresReconciliation } from '../domain/operation.ts'
+import { remoteProjectOf } from '../contracts/config.ts'
+export { nonTerminal } from '../domain/operation.ts'
 
 export type { OperationExecutor } from '../contracts/backend.ts'
 export interface JournalDeps { store: GitProjectStore; clock: Clock; ids: IdSource; actor: ActorContext }
-export const nonTerminal = (op: Operation): boolean => ['planned', 'in_flight', 'uncertain'].includes(op.state)
+type ConfirmOperation = (draft: ProjectSnapshot, operation: Operation, outcome: ExternalOutcome) => void
 export function operationTask(snapshot: ProjectSnapshot, op: Operation): Task | undefined {
   if (op.taskId !== undefined) return own(snapshot.localTasks, String(op.taskId))
   return Object.values(snapshot.localTasks).find(task => op.target.nativeRef && digest(op.target.nativeRef) === digest(task.backendRef))
 }
 export function sameStamp(a: VersionStamp, b: VersionStamp): boolean { return Object.keys(b).every(key => a[key as keyof VersionStamp] === b[key as keyof VersionStamp]) }
+function remotePublication(op: Operation): boolean {
+  return op.action?.kind === 'publish_delivery' && (op.target.kind === 'branch' || op.target.kind === 'pull_request')
+}
+function remoteMerge(op: Operation): boolean {
+  return op.action?.kind === 'merge_delivery' && op.target.kind === 'merge' &&
+    !!op.target.nativeRef && op.target.nativeRef.type !== 'local' && op.target.nativeRef.objectType === 'pr'
+}
+function remoteIssueClose(op: Operation): boolean {
+  return op.action?.kind === 'close_native_issue' && op.target.kind === 'task' &&
+    !!op.target.nativeRef && op.target.nativeRef.type !== 'local' && op.target.nativeRef.objectType === 'issue'
+}
+function managedOperation(op: Operation): boolean { return remotePublication(op) || remoteMerge(op) || remoteIssueClose(op) }
+function nativeCreationBelongsToProject(snapshot: ProjectSnapshot, op: Operation): boolean {
+  const config = snapshot.config.backend, input = nativeIssueCreationSchema.safeParse(op.action?.payload)
+  return config.type !== 'local' && input.success && digest(input.data.project) === digest(remoteProjectOf(config))
+}
+function nativeUpdateIsCurrent(snapshot: ProjectSnapshot, op: Operation): boolean {
+  const input = nativeIssueUpdateSchema.safeParse(op.action?.payload)
+  const binding = op.taskId === undefined ? undefined : own(snapshot.managedNativeTasks ?? {}, String(op.taskId))
+  const workflow = binding && own(snapshot.workflows, binding.taskKey)
+  return input.success && !!binding && !!workflow && op.taskKey === binding.taskKey &&
+    digest(binding) === input.data.bindingDigest && digest(binding.issue) === digest(input.data.ref) &&
+    sameStamp(op.stamp, workflow.stamp) && op.stamp.configRevision === snapshot.project.configRevision &&
+    op.stamp.targetRef === snapshot.repository.targetRef && op.stamp.baseOid === snapshot.repository.baseOid
+}
+function managedOperationTask(snapshot: ProjectSnapshot, op: Operation) {
+  if (!managedOperation(op) || op.taskId === undefined) return undefined
+  const binding = own(snapshot.managedNativeTasks ?? {}, String(op.taskId))
+  return binding && binding.taskKey === op.taskKey && op.target.nativeRef &&
+    digest(remoteMerge(op) ? binding.pullRequest : binding.issue) === digest(op.target.nativeRef) ? binding : undefined
+}
+function managedStampIsCurrent(snapshot: ProjectSnapshot, op: Operation): boolean {
+  const binding = managedOperationTask(snapshot, op)
+  if (!binding || !op.action || !op.stamp.revisionId || snapshot.project.configRevision !== op.stamp.configRevision) return false
+  const workflow = own(snapshot.workflows, binding.taskKey), delivery = workflow && own(workflow.deliveries, op.stamp.revisionId)
+  return !!workflow && !!delivery?.stamp && delivery.taskKey === binding.taskKey && delivery.policyDigest === digest(snapshot.config.workflow) &&
+    sameStamp(op.stamp, op.action.stamp) && sameStamp(op.stamp, workflow.stamp) && stampMatches(delivery.stamp, op.stamp) &&
+    op.target.branchRef === 'refs/heads/' + delivery.branch && delivery.head === op.stamp.head &&
+    binding.target.baseOid === delivery.baseOid && binding.target.targetRef === delivery.targetRef &&
+    (!remotePublication(op) || binding.target.baseOid === snapshot.repository.baseOid && binding.target.targetRef === snapshot.repository.targetRef)
+}
+function operationTaskId(snapshot: ProjectSnapshot, op: Operation): number | undefined {
+  if (op.action?.kind === 'update_native_issue') return op.taskId
+  return managedOperation(op) ? managedOperationTask(snapshot, op)?.taskId : operationTask(snapshot, op)?.taskId
+}
 export function operationStampIsCurrent(snapshot: ProjectSnapshot, op: Operation): boolean {
+  if (op.action?.kind === 'update_native_issue') return nativeUpdateIsCurrent(snapshot, op)
+  if (op.action?.kind === 'create_native_issue') {
+    return nativeCreationBelongsToProject(snapshot, op) && op.stamp.configRevision === snapshot.project.configRevision &&
+      op.stamp.targetRef === snapshot.repository.targetRef && op.stamp.baseOid === snapshot.repository.baseOid
+  }
+  if (managedOperation(op)) return managedStampIsCurrent(snapshot, op)
   const task = operationTask(snapshot, op), workflow = task && own(snapshot.workflows, task.taskKey)
   return !!task && !!workflow && sameStamp(op.stamp, currentStamp(task, factsFromSnapshot(snapshot, task, workflow)))
 }
 export function operationIsCurrent(snapshot: ProjectSnapshot, op: Operation): boolean {
+  if (op.action?.kind === 'update_native_issue') return nativeUpdateIsCurrent(snapshot, op)
+  if (op.action?.kind === 'create_native_issue') return operationStampIsCurrent(snapshot, op)
+  if (managedOperation(op)) {
+    if (!managedStampIsCurrent(snapshot, op)) return false
+    const workflow = own(snapshot.workflows, op.taskKey!)!
+    return !workflow.paused && !workflow.blockers.some(blocker => ['stopped', 'conflict', 'closed_externally', 'external_change'].includes(blocker.code))
+  }
   const task = operationTask(snapshot, op), workflow = task && own(snapshot.workflows, task.taskKey)
   return !!task && !!workflow && sameStamp(op.stamp, currentStamp(task, factsFromSnapshot(snapshot, task, workflow))) && !workflow.paused && !workflow.blockers.some(blocker => ['stopped', 'conflict'].includes(blocker.code)) && task.nativeState === 'open' && task.target.targetRef === snapshot.repository.targetRef && task.target.baseOid === snapshot.repository.baseOid && !Object.values(snapshot.localPullRequests).some(pr => pr.taskKey === task.taskKey && pr.state !== 'open')
 }
@@ -31,6 +93,11 @@ function jsonObject(value: JsonValue | undefined): { [key: string]: JsonValue } 
  * body, acceptancePlanId and every other stamp input below still bind the receipt.
  */
 function evidenceInputsAreCurrent(snapshot: ProjectSnapshot, op: Operation): boolean {
+  if (op.action?.kind === 'update_native_issue') return nativeUpdateIsCurrent(snapshot, op)
+  if (op.action?.kind === 'create_native_issue') {
+    return nativeCreationBelongsToProject(snapshot, op) && op.stamp.targetRef === snapshot.repository.targetRef
+  }
+  if (managedOperation(op)) return managedStampIsCurrent(snapshot, op)
   const task = operationTask(snapshot, op), workflow = task && own(snapshot.workflows, task.taskKey)
   const current = task && workflow ? currentStamp(task, factsFromSnapshot(snapshot, task, workflow)) : null
   // A taskVersion changes for title edits; semantic body/acceptance and all other stamp inputs still bind evidence.
@@ -41,14 +108,10 @@ function evidenceInputsAreCurrent(snapshot: ProjectSnapshot, op: Operation): boo
 }
 function outcomeIdentity(outcome: ExternalOutcome): string {
   // A later observation time alone is not new evidence and must not publish another polling commit.
-  return digest({ status: outcome.status, source: outcome.evidence.source, detail: outcome.evidence.detail, evidenceLevel: outcome.evidence.evidenceLevel })
+  return digest({ status: outcome.status, source: outcome.evidence.source, detail: outcome.evidence.detail, evidenceLevel: outcome.evidence.evidenceLevel, nativeRef: outcome.evidence.nativeRef, mergeCommit: outcome.evidence.mergeCommit })
 }
 export function requestDigest(envelope: CommandEnvelope, actor: ActorContext): string { return digest({ envelope, actor }) }
 const unstarted = (op: Operation): boolean => op.state === 'planned' && op.attempts === 0
-/** Provable zero-effect state: never claimed, no receipt, and no inconclusive inspection history. */
-export function noEffectProven(op: Operation): boolean {
-  return op.state === 'planned' && op.attempts === 0 && op.receipt === null && op.lease == null && (op.history ?? []).every(entry => entry.outcome.status !== 'uncertain' && entry.outcome.status !== 'pending')
-}
 /** A planned check intent whose frozen plan was explicitly superseded has no effect to run. */
 function supersededCheckPlan(draft: ProjectSnapshot, op: Operation): boolean {
   if (op.action?.kind !== 'run_checks') return false
@@ -65,7 +128,7 @@ function terminalizeUnstarted(op: Operation, receipt: ExternalOutcome, stale: bo
 /** Safe only for an intent that has never been claimed; never releases an uncertain effect. */
 export function supersedeStalePlanned(draft: ProjectSnapshot, taskId: number, clock: Clock): void {
   for (const op of Object.values(draft.operations)) {
-    if (!noEffectProven(op) || operationTask(draft, op)?.taskId !== taskId) continue
+    if (!noEffectProven(op) || operationTaskId(draft, op) !== taskId) continue
     // A stale stamp or an explicitly superseded plan both mean the unstarted intent must not run.
     // Inconclusive inspection history is never a no-effect proof: leave it blocking.
     if (operationStampIsCurrent(draft, op) && !supersededCheckPlan(draft, op)) continue
@@ -108,7 +171,7 @@ export function prepareActions(draft: ProjectSnapshot, envelope: CommandEnvelope
       operations.push(sameAction); continue
     }
     // Unknown effects block the task even when later facts suggest a different role.
-    const unresolved = Object.values(draft.operations).find(op => ['in_flight', 'uncertain'].includes(op.state) && operationTask(draft, op)?.taskId === taskId)
+    const unresolved = Object.values(draft.operations).find(op => requiresReconciliation(op) && operationTask(draft, op)?.taskId === taskId)
     if (unresolved) { operations.push(unresolved); continue }
     // Even a newer feedback/config stamp cannot replace an unresolved claim.
     const active = Object.values(draft.operations).find(op => nonTerminal(op) && operationTask(draft, op)?.taskId === taskId && (op.claim ? op.claim.actorId === deps.actor.principalId && op.claim.role === role : op.owner === deps.actor.principalId))
@@ -126,8 +189,13 @@ export function prepareActions(draft: ProjectSnapshot, envelope: CommandEnvelope
 export class OperationJournal {
   private readonly deps: JournalDeps
   private readonly instanceId: string
-  constructor(deps: JournalDeps) { this.deps = { ...deps, actor: actorContextSchema.parse(deps.actor) }; this.instanceId = deps.ids.next('executor-instance') }
-  async prepare(input: CommandEnvelope, inputTransition: Transition): Promise<Operation[]> {
+  private readonly confirmOperation?: ConfirmOperation
+  constructor(deps: JournalDeps, confirmOperation?: ConfirmOperation) {
+    this.deps = { ...deps, actor: actorContextSchema.parse(deps.actor) }
+    this.instanceId = deps.ids.next('executor-instance')
+    if (confirmOperation) this.confirmOperation = confirmOperation
+  }
+  async prepare(input: CommandEnvelope, inputTransition: Transition, plannedTip?: Oid): Promise<Operation[]> {
     const parsed = commandEnvelopeSchema.safeParse(input)
     if (!parsed.success) reject('invalid_request', 'invalid command envelope')
     const envelope = parsed.data, transition = transitionSchema.parse(inputTransition)
@@ -138,6 +206,8 @@ export class OperationJournal {
     if (prior && prior.digest !== hash || existing.some(op => op.requestDigest !== hash)) reject('request_digest_mismatch', 'requestId already has different input')
     if (prior) return (prior.operationIds ?? [prior.operationId]).flatMap(id => { const op = own(before.operations, id); return op ? [op] : [] })
     if (existing.length) return existing
+    // A prepared transition can replace a workflow aggregate, including fields outside its stamp.
+    if (plannedTip !== undefined && before.tip !== plannedTip) reject('stale_version', 'metadata changed after action planning')
     if (this.deps.actor.role !== 'coordinator') reject('authorization_required', 'coordinator required to prepare actions')
     const taskId = 'taskId' in envelope.command ? envelope.command.taskId : undefined
     if (taskId === undefined) reject('invalid_request', 'prepare requires an existing task')
@@ -163,7 +233,7 @@ export class OperationJournal {
   private evidence(status: ExternalOutcome['status'], detail: string): ExternalOutcome { return { status, evidence: { source: 'operator', detail, evidenceLevel: 'operator-attested', observedAt: this.deps.clock.now() } } }
   async supersedeStalePlanned(taskId: number): Promise<void> {
     const before = await this.deps.store.read()
-    if (!Object.values(before.operations).some(op => noEffectProven(op) && operationTask(before, op)?.taskId === taskId && !operationStampIsCurrent(before, op))) return
+    if (!Object.values(before.operations).some(op => noEffectProven(op) && operationTaskId(before, op) === taskId && !operationStampIsCurrent(before, op))) return
     await this.deps.store.transact(before.tip, draft => supersedeStalePlanned(draft, taskId, this.deps.clock))
   }
   async runOperation(id: string, executor: OperationExecutor, signal?: AbortSignal): Promise<ExternalOutcome> {
@@ -189,6 +259,9 @@ export class OperationJournal {
           return { kind: 'terminal' as const, outcome: receipt }
         }
         if (!operationIsCurrent(draft, current)) reject('stale_version', 'environment blocks initial execution')
+        if (managedOperation(current) && Object.values(draft.operations).some(other => other.operationId !== id && other.taskId === current.taskId && requiresReconciliation(other))) {
+          reject('operation_uncertain', 'another effect for the managed task must be reconciled before execution')
+        }
         current.state = 'in_flight'; current.attempts++; current.updatedAt = now
         current.lease = { ownerInstanceId: this.instanceId, expiresAt: new Date(Date.parse(now) + 60_000).toISOString() }
         return { kind: 'execute' as const, op: structuredClone(current) }
@@ -210,8 +283,8 @@ export class OperationJournal {
     let op = own(snapshot.operations, id)
     if (!op) reject('not_found', 'operation not found')
     if (unstarted(op) && !operationStampIsCurrent(snapshot, op)) {
-      const task = operationTask(snapshot, op)
-      if (task) { await this.supersedeStalePlanned(task.taskId); op = await this.get(id) }
+      const taskId = operationTaskId(snapshot, op)
+      if (taskId !== undefined) { await this.supersedeStalePlanned(taskId); op = await this.get(id) }
     }
     if (op.state === 'confirmed' || op.state === 'failed') { if (!op.receipt) reject('invalid_config', 'terminal operation has no receipt'); return op.receipt }
     let outcome: ExternalOutcome
@@ -240,7 +313,25 @@ export class OperationJournal {
       try {
         return (await this.deps.store.transact(before.tip, draft => {
           const { op, stale, result } = this.receiptPlan(draft, observed, outcome)
-          const task = operationTask(draft, op), now = this.deps.clock.now()
+          if (!stale && nonTerminal(op) && outcome.status === 'confirmed') this.confirmOperation?.(draft, op, outcome)
+          const managed = managedOperationTask(draft, op)
+          const task = managed ?? operationTask(draft, op), now = this.deps.clock.now()
+          if (!stale && nonTerminal(op) && remoteMerge(op) && outcome.status === 'confirmed' &&
+              (!managed || !outcome.evidence.mergeCommit || !outcome.evidence.nativeRef ||
+                digest(outcome.evidence.nativeRef) !== digest(managed.pullRequest))) {
+            reject('remote_conflict', 'verified native merge receipt does not match its managed pull request')
+          }
+          if (!stale && nonTerminal(op) && op.target.kind === 'pull_request' && remotePublication(op) && outcome.status === 'confirmed') {
+            const ref = outcome.evidence.nativeRef
+            if (!managed || !ref || ref.objectType !== 'pr' || !ref.nativeNumber || ref.type !== managed.issue.type ||
+                ref.project !== managed.issue.project || ref.instance !== managed.issue.instance ||
+                managed.pullRequest !== null && digest(managed.pullRequest) !== digest(ref) ||
+                Object.values(draft.managedNativeTasks ?? {}).some(binding => binding.taskId !== managed.taskId &&
+                  (binding.pullRequest?.nativeId === ref.nativeId || binding.pullRequest?.nativeNumber === ref.nativeNumber))) {
+              reject('remote_conflict', 'verified PR cannot be associated with this managed task')
+            }
+            managed.pullRequest = ref
+          }
           const eventId = this.deps.ids.next('event')
           if (task) put(draft.events, eventId, { eventId, taskKey: task.taskKey, type: stale ? 'operation.stale_result' : 'operation.receipt', revisionId: observed.stamp.revisionId, at: now, payload: { operationId: op.operationId, outcome, stamp: observed.stamp } })
           op.history = [...(op.history ?? []), { outcome, stale, recordedAt: now }]; op.updatedAt = now

@@ -1,0 +1,98 @@
+name: Taskflow service
+
+on:
+  push:
+    paths:
+      - service/**
+      - .github/workflows/taskflow-service.yml
+  pull_request:
+    paths:
+      - service/**
+      - .github/workflows/taskflow-service.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  service:
+    name: ${{ matrix.os }} / Node ${{ matrix.node }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        node: [24, 26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: service
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+          package-manager-cache: false
+      - name: Report tool versions
+        run: |
+          node --version
+          git --version
+      - name: Install locked dependencies
+        run: npm exec --yes --package=pnpm@11.28.5 -- pnpm install --frozen-lockfile
+      - name: Type check
+        run: node scripts/typecheck.mjs
+      - name: Build
+        run: node scripts/build.mjs
+      - name: Run all service tests
+        run: node scripts/test.mjs all
+      - name: Verify explicit integration target guards without credentials
+        run: node --test test-integration/target.test.mjs
+      - name: Test installed release package
+        run: node scripts/pack-check.mjs
+      - name: Verify handover from a clean package install
+        shell: pwsh
+        run: |
+          $dir = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'taskflow-handover')
+          $package = (npm pack --json --ignore-scripts --pack-destination $dir.FullName | Out-String) | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or @($package).Count -ne 1) { throw 'Could not pack Taskflow' }
+          node scripts/verify-installed-handover.mjs (Join-Path $dir.FullName $package[0].filename) (Join-Path $dir.FullName 'receipt.json')
+      - name: Install Chromium
+        run: npm exec -- playwright install --with-deps chromium
+      - name: Read-only browser tests
+        run: npm exec -- playwright test
+  minimum-git:
+    name: Windows / Git 2.31.0
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: service
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Install locked dependencies
+        run: npm exec --yes --package=pnpm@11.28.5 -- pnpm install --frozen-lockfile
+      - name: Add verified MinGit to the test PATH
+        shell: pwsh
+        run: |
+          $directory = Join-Path $env:RUNNER_TEMP 'taskflow-mingit-2.31.0'
+          $archive = "$directory.zip"
+          Invoke-WebRequest -Uri 'https://github.com/git-for-windows/git/releases/download/v2.31.0.windows.1/MinGit-2.31.0-64-bit.zip' -OutFile $archive
+          if ((Get-FileHash -LiteralPath $archive).Hash -ne 'c470e5dfd3ac4fc257fedb1fd83f67b28977163f3b36dda7b4d57c808e5e2b46') {
+            throw 'Unexpected MinGit archive hash'
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $directory
+          Join-Path $directory 'cmd' | Out-File -LiteralPath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Verify storage, workspaces, checks and handover at the Git floor
+        shell: pwsh
+        run: |
+          $version = git --version
+          if ($version -ne 'git version 2.31.0.windows.1') { throw "Unexpected Git: $version" }
+          node scripts/test.mjs storage workspaces checks handover release

@@ -99,6 +99,8 @@ export const backendRefSchema = z.strictObject({
   project: idSchema,
   objectType: objectTypeSchema,
   nativeId: idSchema,
+  /** Remote REST locators are display numbers, distinct from the immutable native database id. */
+  nativeNumber: z.number().int().positive().optional(),
 })
 export type BackendRef = z.infer<typeof backendRefSchema>
 
@@ -148,8 +150,33 @@ export const nativeTaskSchema = z.strictObject({
   state: nativeTaskStateSchema,
   revision: idSchema,
   fetchedAt: timestampSchema,
+  labels: z.array(z.strictObject({ id: idSchema, name: z.string() })).optional(),
 })
 export type NativeTask = z.infer<typeof nativeTaskSchema>
+
+export const nativeRepositorySchema = z.strictObject({
+  type: backendTypeSchema,
+  instance: idSchema,
+  project: idSchema,
+  nativeId: idSchema,
+})
+export type NativeRepository = z.infer<typeof nativeRepositorySchema>
+
+export const nativeBranchTipSchema = z.strictObject({
+  repository: nativeRepositorySchema,
+  ref: branchRefSchema,
+  oid: oidSchema,
+})
+export type NativeBranchTip = z.infer<typeof nativeBranchTipSchema>
+
+export const nativeMergePolicySchema = z.strictObject({
+  method: z.enum(['merge', 'squash']),
+  targetGuard: z.enum(['atomic', 'refresh-only']),
+})
+export const nativeMergeTargetSchema = nativeMergePolicySchema.extend({
+  ref: backendRefSchema, source: nativeBranchTipSchema, target: nativeBranchTipSchema,
+})
+export type NativeMergeTarget = z.infer<typeof nativeMergeTargetSchema>
 
 export const nativePullRequestStateSchema = z.enum(['open', 'closed', 'merged'])
 export type NativePullRequestState = z.infer<typeof nativePullRequestStateSchema>
@@ -166,6 +193,14 @@ export const nativePullRequestSchema = z.strictObject({
   state: nativePullRequestStateSchema,
   revision: idSchema,
   fetchedAt: timestampSchema,
+  /** Old records remain readable. Remote adapters must supply both complete repository identities. */
+  source: nativeBranchTipSchema.optional(),
+  target: nativeBranchTipSchema.optional(),
+  mergeCommit: oidSchema.nullable().optional(),
+}).superRefine((value, ctx) => {
+  if (value.ref.nativeNumber !== undefined && value.ref.nativeNumber !== value.displayNumber) ctx.addIssue({ code: 'custom', path: ['displayNumber'], message: 'PR display number differs from its native locator' })
+  if (value.source && (value.source.ref !== 'refs/heads/' + value.sourceBranch || value.source.oid !== value.head || value.source.repository.type !== value.ref.type || value.source.repository.instance !== value.ref.instance)) ctx.addIssue({ code: 'custom', path: ['source'], message: 'source identity differs from PR platform, instance, branch or head' })
+  if (value.target && (value.target.ref !== value.targetRef || value.target.oid !== value.baseOid || value.target.repository.type !== value.ref.type || value.target.repository.instance !== value.ref.instance || value.target.repository.project !== value.ref.project)) ctx.addIssue({ code: 'custom', path: ['target'], message: 'target identity differs from PR repository, branch or base' })
 })
 export type NativePullRequest = z.infer<typeof nativePullRequestSchema>
 
@@ -180,6 +215,61 @@ export const nativeCheckConclusionSchema = z.enum([
 ])
 export type NativeCheckConclusion = z.infer<typeof nativeCheckConclusionSchema>
 
+export const nativeInstanceUrlSchema = z.url().refine(value => {
+  const url = new URL(value)
+  return !url.username && !url.password && !url.search && !url.hash && (url.protocol === 'https:' || url.protocol === 'http:' && ['127.0.0.1', '[::1]'].includes(url.hostname))
+}, 'native instance must use a credential-free HTTPS URL or loopback fixture')
+
+export const trustedCheckSourceSchema = z.discriminatedUnion('provider', [
+  z.strictObject({ provider: z.literal('github'), appId: idSchema, workflowId: idSchema }),
+  z.strictObject({ provider: z.literal('forgejo'), actorId: idSchema, workflowId: idSchema }),
+])
+export const remoteCheckRequirementSchema = z.strictObject({
+  instance: nativeInstanceUrlSchema, project: idSchema, name: idSchema,
+  kind: z.enum(['check-run', 'actions-job', 'commit-status']),
+  trustedSource: trustedCheckSourceSchema,
+  revisionKind: z.enum(['head', 'test-merge', 'merge-group']),
+  trigger: z.string().regex(/^[a-z][a-z0-9_]{0,63}$/).optional(),
+  /** Base64url DER SubjectPublicKeyInfo for a separately controlled CI evidence signer. */
+  checkoutKey: z.string().regex(/^[A-Za-z0-9_-]{59}$/).optional(),
+})
+export type RemoteCheckRequirement = z.infer<typeof remoteCheckRequirementSchema>
+
+export const checkoutAttestationSchema = z.strictObject({
+  version: z.literal(1),
+  instance: nativeInstanceUrlSchema,
+  project: idSchema,
+  repositoryId: idSchema,
+  pullRequestId: idSchema,
+  checkId: idSchema,
+  checkName: idSchema,
+  source: trustedCheckSourceSchema,
+  runId: idSchema,
+  attemptKind: z.enum(['workflow-run', 'job']),
+  attempt: z.number().int().positive(),
+  revisionKind: z.enum(['head', 'test-merge', 'merge-group']),
+  oid: oidSchema,
+  sourceHead: oidSchema,
+  targetHead: oidSchema,
+})
+export const signedCheckoutAttestationSchema = z.strictObject({
+  claim: checkoutAttestationSchema,
+  signature: z.string().regex(/^[A-Za-z0-9_-]{86}$/),
+})
+export type CheckoutAttestation = z.infer<typeof checkoutAttestationSchema>
+
+export const testedRevisionSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('unknown') }),
+  z.strictObject({
+    kind: z.enum(['head', 'test-merge', 'merge-group']), oid: oidSchema, sourceHead: oidSchema,
+    targetHead: oidSchema.nullable(),
+    proof: z.strictObject({
+      runId: idSchema, runAttempt: z.number().int().positive(), artifactId: idSchema, digest: contentHashSchema,
+      attestation: signedCheckoutAttestationSchema.optional(),
+    }),
+  }),
+])
+
 /** Remote CI observation bound to an exact head; it never substitutes for local checks. */
 export const nativeCheckSchema = z.strictObject({
   id: idSchema,
@@ -191,6 +281,25 @@ export const nativeCheckSchema = z.strictObject({
   detailsUrl: z.url().nullable(),
   startedAt: timestampSchema.nullable(),
   completedAt: timestampSchema.nullable(),
+  /** Provider metadata displayed for observation only. It does not authorize a workflow gate. */
+  observation: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('github-check-run'), appId: idSchema.nullable(), suiteId: idSchema.nullable() }),
+    z.strictObject({
+      kind: z.literal('forgejo-actions-job'), runId: idSchema, workflowId: idSchema, actorId: idSchema.nullable(),
+      jobAttempt: z.number().int().positive().nullable(),
+    }),
+  ]).optional(),
+  /** Association head and actual tested revision are separate facts. Missing provenance cannot pass. */
+  provenance: z.strictObject({
+    instance: nativeInstanceUrlSchema, project: idSchema, kind: z.enum(['check-run', 'actions-job', 'commit-status']),
+    source: trustedCheckSourceSchema,
+    runId: idSchema, runAttempt: z.number().int().positive(),
+    repositoryId: idSchema.optional(),
+    pullRequestId: idSchema.optional(),
+    trigger: z.string().optional(),
+  }).optional(),
+  testedRevision: testedRevisionSchema.optional(),
+  fetchedAt: timestampSchema.optional(),
 })
 export type NativeCheck = z.infer<typeof nativeCheckSchema>
 
@@ -271,6 +380,13 @@ export const decisionSchema = z.strictObject({
 })
 export type Decision = z.infer<typeof decisionSchema>
 
+export const localMergeTargetSchema = z.strictObject({
+  targetRef: branchRefSchema,
+  baseOid: oidSchema,
+  worktreeId: contentHashSchema,
+})
+export type LocalMergeTarget = z.infer<typeof localMergeTargetSchema>
+
 export const decisionRequestSchema = z.strictObject({
   requestId: idSchema,
   stamp: versionStampSchema.optional(),
@@ -281,6 +397,8 @@ export const decisionRequestSchema = z.strictObject({
   head: oidSchema.nullable(),
   targetRef: branchRefSchema.nullable(),
   policyDigest: contentHashSchema,
+  mergeTarget: localMergeTargetSchema.optional(),
+  nativeMergeTarget: nativeMergeTargetSchema.optional(),
   state: z.enum(['pending', 'decided', 'superseded']),
   decision: decisionSchema.nullable(),
   createdAt: timestampSchema,
@@ -381,13 +499,10 @@ export const findingSchema = z.strictObject({
 })
 export type Finding = z.infer<typeof findingSchema>
 
-export const checkDefinitionSchema = z.strictObject({
-  id: idSchema,
-  source: checkSourceSchema,
-  argv: z.array(z.string().min(1)).min(1),
-  required: z.boolean(),
-  timeoutMs: z.number().int().positive().nullable(),
-})
+export const checkDefinitionSchema = z.discriminatedUnion('source', [
+  z.strictObject({ id: idSchema, source: z.literal('local'), argv: z.array(z.string().min(1)).min(1), required: z.boolean(), timeoutMs: z.number().int().positive().nullable() }),
+  z.strictObject({ id: idSchema, source: z.literal('remote'), requirement: remoteCheckRequirementSchema, required: z.boolean(), timeoutMs: z.null() }),
+])
 export type CheckDefinition = z.infer<typeof checkDefinitionSchema>
 
 export const checkPlanSchema = z.strictObject({
@@ -422,6 +537,11 @@ export const checkAttemptSchema = z.strictObject({
   outputDigest: contentHashSchema.nullable(),
   startedAt: timestampSchema,
   completedAt: timestampSchema.nullable(),
+  nativeEvidence: nativeCheckSchema.optional(),
+  nativeEvidenceVerdict: z.enum([
+    'verified', 'invalid_evidence', 'wrong_source', 'wrong_revision', 'stale', 'not_successful',
+    'no_observation', 'ambiguous_observation', 'checkout_proof_missing',
+  ]).optional(),
 })
 export type CheckAttempt = z.infer<typeof checkAttemptSchema>
 
@@ -497,6 +617,8 @@ export const feedbackSchema = z.strictObject({
 export type Feedback = z.infer<typeof feedbackSchema>
 
 export const evidenceSchema = z.strictObject({
+  nativeRef: backendRefSchema.optional(),
+  mergeCommit: oidSchema.optional(),
   source: z.enum(['host', 'native', 'git', 'operator']),
   detail: z.string().min(1),
   evidenceLevel: evidenceLevelSchema,
@@ -530,6 +652,9 @@ export const actionKindSchema = z.enum([
   'publish_delivery',
   'request_decision',
   'merge_delivery',
+  'create_native_issue',
+  'update_native_issue',
+  'close_native_issue',
   'sync_native',
   'cleanup_workspace',
   'notify_user',
@@ -663,12 +788,25 @@ export const decisionNeedSchema = z.strictObject({
   requestId: idSchema,
   kind: decisionKindSchema,
   reason: z.string().min(1),
+  mergeTarget: localMergeTargetSchema.optional(),
+  nativeMergeTarget: nativeMergeTargetSchema.optional(),
+  nativeMergeTargetHash: contentHashSchema.optional(),
 })
 export type DecisionNeed = z.infer<typeof decisionNeedSchema>
 
 export function recordOf<T extends z.ZodType>(value: T): z.ZodRecord<z.ZodString, T> {
   return z.record(idSchema, value)
 }
+
+export const localMergeRecordSchema = z.strictObject({
+  operationId: idSchema,
+  requestId: idSchema,
+  target: localMergeTargetSchema,
+  stamp: versionStampSchema,
+  candidate: oidSchema,
+  confirmedAt: timestampSchema.nullable(),
+})
+export type LocalMergeRecord = z.infer<typeof localMergeRecordSchema>
 
 export const workflowStateSchema = z.strictObject({
   taskKey: taskKeySchema,
@@ -690,6 +828,7 @@ export const workflowStateSchema = z.strictObject({
   checkAttempts: recordOf(checkAttemptSchema),
   acceptancePlans: recordOf(acceptancePlanSchema),
   acceptanceRuns: recordOf(acceptanceRunSchema),
+  localMerge: localMergeRecordSchema.optional(),
   artifacts: recordOf(artifactSchema),
   feedback: recordOf(feedbackSchema),
   updatedAt: timestampSchema,

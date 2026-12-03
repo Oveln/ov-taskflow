@@ -151,6 +151,18 @@ test('prepare_commits_business_facts_events_and_frozen_action_in_one_commit', as
   assert.deepEqual((await f.store.read()).operations[op.operationId], op)
 })
 
+test('prepare_refuses_a_transition_built_before_same_stamp_metadata_changed', async t => {
+  const f = await journalFixture(t)
+  await f.store.transact(f.before.tip, draft => {
+    draft.workflows['task-1']!.paused = true
+  })
+  const concurrent = await f.store.read()
+  assert.deepEqual(concurrent.workflows['task-1']!.stamp, f.envelope.expectedVersion)
+  await assert.rejects(f.journal.prepare(f.envelope, f.transition, f.before.tip), /metadata changed after action planning/)
+  assert.equal((await f.store.read()).tip, concurrent.tip)
+  assert.equal((await f.store.read()).workflows['task-1']!.paused, true)
+})
+
 test('claim_reuse_replays_same_operation_for_each_request_without_rewriting_packet', async t => {
   const f = await journalFixture(t), [op] = await f.journal.prepare(f.envelope, f.transition)
   assert.ok(op)

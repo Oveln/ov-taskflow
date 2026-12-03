@@ -29,7 +29,11 @@ function fixture(t: TestContext) {
 function alive(pid: number) { try { process.kill(pid, 0); return true } catch { return false } }
 async function gone(pid: number) {
   for (let i = 0; i < 100 && alive(pid); i++) await new Promise(resolve => setTimeout(resolve, 20))
-  assert.equal(alive(pid), false, 'confirmed owned descendant must terminate')
+  let detail = ''
+  if (process.platform === 'linux' && alive(pid)) {
+    try { detail = '\n' + readFileSync('/proc/' + pid + '/status', 'utf8') } catch {}
+  }
+  assert.equal(alive(pid), false, 'confirmed owned descendant must terminate' + detail)
 }
 
 test('timeout_defaults_and_maximum_are_fixed', () => {

@@ -1,0 +1,1632 @@
+{
+  "provenance": {
+    "source": "https://forgejo.oveln.icu:6080/swagger.v1.json",
+    "observedAt": "2026-12-02T02:52:25.432Z",
+    "sha256": "f5f7dc9e05ebe6b34756d943ebab4d92954115617b53026a2e75fd9a54f41876",
+    "projection": true
+  },
+  "openapi": {
+    "swagger": "2.0",
+    "info": {
+      "description": "This documentation describes the Forgejo API.",
+      "title": "Forgejo API",
+      "license": {
+        "name": "This file is distributed under the MIT license for the purpose of interoperability",
+        "url": "http://opensource.org/licenses/MIT"
+      },
+      "version": "16.0.6+gitea-1.22.0"
+    },
+    "paths": {
+      "/repos/{owner}/{repo}/git/commits/{sha}": {
+        "get": {
+          "operationId": "repoGetSingleCommit"
+        }
+      },
+      "/repos/{owner}/{repo}/issues": {
+        "get": {
+          "produces": [
+            "application/json"
+          ],
+          "tags": [
+            "issue"
+          ],
+          "summary": "List a repository's issues",
+          "operationId": "issueListIssues",
+          "parameters": [
+            {
+              "type": "string",
+              "description": "owner of the repo",
+              "name": "owner",
+              "in": "path",
+              "required": true
+            },
+            {
+              "type": "string",
+              "description": "name of the repo",
+              "name": "repo",
+              "in": "path",
+              "required": true
+            },
+            {
+              "enum": [
+                "closed",
+                "open",
+                "all"
+              ],
+              "type": "string",
+              "description": "whether issue is open or closed",
+              "name": "state",
+              "in": "query"
+            },
+            {
+              "type": "string",
+              "description": "comma separated list of labels. Fetch only issues that have any of this labels. Non existent labels are discarded",
+              "name": "labels",
+              "in": "query"
+            },
+            {
+              "type": "string",
+              "description": "search string",
+              "name": "q",
+              "in": "query"
+            },
+            {
+              "enum": [
+                "issues",
+                "pulls"
+              ],
+              "type": "string",
+              "description": "filter by type (issues / pulls) if set",
+              "name": "type",
+              "in": "query"
+            },
+            {
+              "type": "string",
+              "description": "comma separated list of milestone names or ids. It uses names and fall back to ids. Fetch only issues that have any of this milestones. Non existent milestones are discarded",
+              "name": "milestones",
+              "in": "query"
+            },
+            {
+              "type": "string",
+              "format": "date-time",
+              "description": "Only show items updated after the given time. This is a timestamp in RFC 3339 format",
+              "name": "since",
+              "in": "query"
+            },
+            {
+              "type": "string",
+              "format": "date-time",
+              "description": "Only show items updated before the given time. This is a timestamp in RFC 3339 format",
+              "name": "before",
+              "in": "query"
+            },
+            {
+              "type": "string",
+              "description": "Only show items which were created by the given user",
+              "name": "created_by",
+              "in": "query"
+            },
+            {
+              "type": "string",
+              "description": "Only show items for which the given user is assigned",
+              "name": "assigned_by",
+              "in": "query"
+            },
+            {
+              "type": "string",
+              "description": "Only show items in which the given user was mentioned",
+              "name": "mentioned_by",
+              "in": "query"
+            },
+            {
+              "type": "integer",
+              "description": "page number of results to return (1-based)",
+              "name": "page",
+              "in": "query"
+            },
+            {
+              "type": "integer",
+              "description": "page size of results",
+              "name": "limit",
+              "in": "query"
+            },
+            {
+              "enum": [
+                "relevance",
+                "latest",
+                "oldest",
+                "recentupdate",
+                "leastupdate",
+                "mostcomment",
+                "leastcomment",
+                "nearduedate",
+                "farduedate"
+              ],
+              "type": "string",
+              "default": "latest",
+              "description": "Type of sort",
+              "name": "sort",
+              "in": "query"
+            }
+          ],
+          "responses": {
+            "200": {
+              "$ref": "#/responses/IssueList"
+            },
+            "404": {
+              "$ref": "#/responses/notFound"
+            },
+            "422": {
+              "$ref": "#/responses/validationError"
+            }
+          }
+        },
+        "post": {
+          "consumes": [
+            "application/json"
+          ],
+          "produces": [
+            "application/json"
+          ],
+          "tags": [
+            "issue"
+          ],
+          "summary": "Create an issue. If using deadline only the date will be taken into account, and time of day ignored.",
+          "operationId": "issueCreateIssue",
+          "parameters": [
+            {
+              "type": "string",
+              "description": "owner of the repo",
+              "name": "owner",
+              "in": "path",
+              "required": true
+            },
+            {
+              "type": "string",
+              "description": "name of the repo",
+              "name": "repo",
+              "in": "path",
+              "required": true
+            },
+            {
+              "name": "body",
+              "in": "body",
+              "schema": {
+                "$ref": "#/definitions/CreateIssueOption"
+              }
+            }
+          ],
+          "responses": {
+            "201": {
+              "$ref": "#/responses/Issue"
+            },
+            "403": {
+              "$ref": "#/responses/forbidden"
+            },
+            "404": {
+              "$ref": "#/responses/notFound"
+            },
+            "412": {
+              "$ref": "#/responses/error"
+            },
+            "422": {
+              "$ref": "#/responses/validationError"
+            },
+            "423": {
+              "$ref": "#/responses/repoArchivedError"
+            }
+          }
+        }
+      },
+      "/repos/{owner}/{repo}/issues/{index}": {
+        "get": {
+          "produces": [
+            "application/json"
+          ],
+          "tags": [
+            "issue"
+          ],
+          "summary": "Get an issue",
+          "operationId": "issueGetIssue",
+          "parameters": [
+            {
+              "type": "string",
+              "description": "owner of the repo",
+              "name": "owner",
+              "in": "path",
+              "required": true
+            },
+            {
+              "type": "string",
+              "description": "name of the repo",
+              "name": "repo",
+              "in": "path",
+              "required": true
+            },
+            {
+              "type": "integer",
+              "format": "int64",
+              "description": "index of the issue to get",
+              "name": "index",
+              "in": "path",
+              "required": true
+            }
+          ],
+          "responses": {
+            "200": {
+              "$ref": "#/responses/Issue"
+            },
+            "404": {
+              "$ref": "#/responses/notFound"
+            }
+          }
+        },
+        "delete": {
+          "tags": [
+            "issue"
+          ],
+          "summary": "Delete an issue",
+          "operationId": "issueDelete",
+          "parameters": [
+            {
+              "type": "string",
+              "description": "owner of the repo",
+              "name": "owner",
+              "in": "path",
+              "required": true
+            },
+            {
+              "type": "string",
+              "description": "name of the repo",
+              "name": "repo",
+              "in": "path",
+              "required": true
+            },
+            {
+              "type": "integer",
+              "format": "int64",
+              "description": "index of issue to delete",
+              "name": "index",
+              "in": "path",
+              "required": true
+            }
+          ],
+          "responses": {
+            "204": {
+              "$ref": "#/responses/empty"
+            },
+            "403": {
+              "$ref": "#/responses/forbidden"
+            },
+            "404": {
+              "$ref": "#/responses/notFound"
+            }
+          }
+        },
+        "patch": {
+          "consumes": [
+            "application/json"
+          ],
+          "produces": [
+            "application/json"
+          ],
+          "tags": [
+            "issue"
+          ],
+          "summary": "Edit an issue. If using deadline only the date will be taken into account, and time of day ignored.",
+          "operationId": "issueEditIssue",
+          "parameters": [
+            {
+              "type": "string",
+              "description": "owner of the repo",
+              "name": "owner",
+              "in": "path",
+              "required": true
+            },
+            {
+              "type": "string",
+              "description": "name of the repo",
+              "name": "repo",
+              "in": "path",
+              "required": true
+            },
+            {
+              "type": "integer",
+              "format": "int64",
+              "description": "index of the issue to edit",
+              "name": "index",
+              "in": "path",
+              "required": true
+            },
+            {
+              "name": "body",
+              "in": "body",
+              "schema": {
+                "$ref": "#/definitions/EditIssueOption"
+              }
+            }
+          ],
+          "responses": {
+            "201": {
+              "$ref": "#/responses/Issue"
+            },
+            "403": {
+              "$ref": "#/responses/forbidden"
+            },
+            "404": {
+              "$ref": "#/responses/notFound"
+            },
+            "412": {
+              "$ref": "#/responses/error"
+            }
+          }
+        }
+      },
+      "/repos/{owner}/{repo}/pulls": {
+        "get": {
+          "produces": [
+            "application/json"
+          ],
+          "tags": [
+            "repository"
+          ],
+          "summary": "List a repo's pull requests. If a pull request is selected but fails to be retrieved for any reason, it will be a null value in the list of results.",
+          "operationId": "repoListPullRequests",
+          "parameters": [
+            {
+              "type": "string",
+              "description": "Owner of the repo",
+              "name": "owner",
+              "in": "path",
+              "required": true
+            },
+            {
+              "type": "string",
+              "description": "Name of the repo",
+              "name": "repo",
+              "in": "path",
+              "required": true
+            },
+            {
+              "enum": [
+                "open",
+                "closed",
+                "all"
+              ],
+              "type": "string",
+              "default": "open",
+              "description": "State of pull request",
+              "name": "state",
+              "in": "query"
+            },
+            {
+              "enum": [
+                "oldest",
+                "recentupdate",
+                "recentclose",
+                "leastupdate",
+                "mostcomment",
+                "leastcomment",
+                "priority"
+              ],
+              "type": "string",
+              "description": "Type of sort",
+              "name": "sort",
+              "in": "query"
+            },
+            {
+              "type": "integer",
+              "format": "int64",
+              "description": "ID of the milestone",
+              "name": "milestone",
+              "in": "query"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "collectionFormat": "multi",
+              "description": "Label IDs",
+              "name": "labels",
+              "in": "query"
+            },
+            {
+              "type": "string",
+              "description": "Filter by pull request author",
+              "name": "poster",
+              "in": "query"
+            },
+            {
+              "type": "string",
+              "description": "Filter by base branch name",
+              "name": "base",
+              "in": "query"
+            },
+            {
+              "type": "string",
+              "description": "Filter by head branch name",
+              "name": "head",
+              "in": "query"
+            },
+            {
+              "minimum": 1,
+              "type": "integer",
+              "default": 1,
+              "description": "Page number of results to return (1-based)",
+              "name": "page",
+              "in": "query"
+            },
+            {
+              "minimum": 0,
+              "type": "integer",
+              "description": "Page size of results",
+              "name": "limit",
+              "in": "query"
+            }
+          ],
+          "responses": {
+            "200": {
+              "$ref": "#/responses/PullRequestList"
+            },
+            "400": {
+              "$ref": "#/responses/error"
+            },
+            "404": {
+              "$ref": "#/responses/notFound"
+            },
+            "500": {
+              "$ref": "#/responses/error"
+            }
+          }
+        },
+        "post": {
+          "consumes": [
+            "application/json"
+          ],
+          "produces": [
+            "application/json"
+          ],
+          "tags": [
+            "repository"
+          ],
+          "summary": "Create a pull request",
+          "operationId": "repoCreatePullRequest",
+          "parameters": [
+            {
+              "type": "string",
+              "description": "owner of the repo",
+              "name": "owner",
+              "in": "path",
+              "required": true
+            },
+            {
+              "type": "string",
+              "description": "name of the repo",
+              "name": "repo",
+              "in": "path",
+              "required": true
+            },
+            {
+              "name": "body",
+              "in": "body",
+              "schema": {
+                "$ref": "#/definitions/CreatePullRequestOption"
+              }
+            }
+          ],
+          "responses": {
+            "201": {
+              "$ref": "#/responses/PullRequest"
+            },
+            "404": {
+              "$ref": "#/responses/notFound"
+            },
+            "409": {
+              "$ref": "#/responses/error"
+            },
+            "413": {
+              "$ref": "#/responses/quotaExceeded"
+            },
+            "422": {
+              "$ref": "#/responses/validationError"
+            },
+            "423": {
+              "$ref": "#/responses/repoArchivedError"
+            }
+          }
+        }
+      },
+      "/repos/{owner}/{repo}/pulls/{index}": {
+        "get": {
+          "produces": [
+            "application/json"
+          ],
+          "tags": [
+            "repository"
+          ],
+          "summary": "Get a pull request",
+          "operationId": "repoGetPullRequest",
+          "parameters": [
+            {
+              "type": "string",
+              "description": "owner of the repo",
+              "name": "owner",
+              "in": "path",
+              "required": true
+            },
+            {
+              "type": "string",
+              "description": "name of the repo",
+              "name": "repo",
+              "in": "path",
+              "required": true
+            },
+            {
+              "type": "integer",
+              "format": "int64",
+              "description": "index of the pull request to get",
+              "name": "index",
+              "in": "path",
+              "required": true
+            }
+          ],
+          "responses": {
+            "200": {
+              "$ref": "#/responses/PullRequest"
+            },
+            "404": {
+              "$ref": "#/responses/notFound"
+            }
+          }
+        },
+        "patch": {
+          "consumes": [
+            "application/json"
+          ],
+          "produces": [
+            "application/json"
+          ],
+          "tags": [
+            "repository"
+          ],
+          "summary": "Update a pull request. If using deadline only the date will be taken into account, and time of day ignored.",
+          "operationId": "repoEditPullRequest",
+          "parameters": [
+            {
+              "type": "string",
+              "description": "owner of the repo",
+              "name": "owner",
+              "in": "path",
+              "required": true
+            },
+            {
+              "type": "string",
+              "description": "name of the repo",
+              "name": "repo",
+              "in": "path",
+              "required": true
+            },
+            {
+              "type": "integer",
+              "format": "int64",
+              "description": "index of the pull request to edit",
+              "name": "index",
+              "in": "path",
+              "required": true
+            },
+            {
+              "name": "body",
+              "in": "body",
+              "schema": {
+                "$ref": "#/definitions/EditPullRequestOption"
+              }
+            }
+          ],
+          "responses": {
+            "201": {
+              "$ref": "#/responses/PullRequest"
+            },
+            "403": {
+              "$ref": "#/responses/forbidden"
+            },
+            "404": {
+              "$ref": "#/responses/notFound"
+            },
+            "409": {
+              "$ref": "#/responses/error"
+            },
+            "412": {
+              "$ref": "#/responses/error"
+            },
+            "422": {
+              "$ref": "#/responses/validationError"
+            }
+          }
+        }
+      },
+      "/repos/{owner}/{repo}/pulls/{index}/merge": {
+        "get": {
+          "produces": [
+            "application/json"
+          ],
+          "tags": [
+            "repository"
+          ],
+          "summary": "Check if a pull request has been merged",
+          "operationId": "repoPullRequestIsMerged",
+          "parameters": [
+            {
+              "type": "string",
+              "description": "owner of the repo",
+              "name": "owner",
+              "in": "path",
+              "required": true
+            },
+            {
+              "type": "string",
+              "description": "name of the repo",
+              "name": "repo",
+              "in": "path",
+              "required": true
+            },
+            {
+              "type": "integer",
+              "format": "int64",
+              "description": "index of the pull request",
+              "name": "index",
+              "in": "path",
+              "required": true
+            }
+          ],
+          "responses": {
+            "204": {
+              "description": "pull request has been merged"
+            },
+            "404": {
+              "description": "pull request has not been merged"
+            }
+          }
+        },
+        "post": {
+          "produces": [
+            "application/json"
+          ],
+          "tags": [
+            "repository"
+          ],
+          "summary": "Merge a pull request",
+          "operationId": "repoMergePullRequest",
+          "parameters": [
+            {
+              "type": "string",
+              "description": "owner of the repo",
+              "name": "owner",
+              "in": "path",
+              "required": true
+            },
+            {
+              "type": "string",
+              "description": "name of the repo",
+              "name": "repo",
+              "in": "path",
+              "required": true
+            },
+            {
+              "type": "integer",
+              "format": "int64",
+              "description": "index of the pull request to merge",
+              "name": "index",
+              "in": "path",
+              "required": true
+            },
+            {
+              "name": "body",
+              "in": "body",
+              "schema": {
+                "$ref": "#/definitions/MergePullRequestOption"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "$ref": "#/responses/empty"
+            },
+            "404": {
+              "$ref": "#/responses/notFound"
+            },
+            "405": {
+              "$ref": "#/responses/empty"
+            },
+            "409": {
+              "$ref": "#/responses/error"
+            },
+            "413": {
+              "$ref": "#/responses/quotaExceeded"
+            },
+            "423": {
+              "$ref": "#/responses/repoArchivedError"
+            }
+          }
+        },
+        "delete": {
+          "produces": [
+            "application/json"
+          ],
+          "tags": [
+            "repository"
+          ],
+          "summary": "Cancel the scheduled auto merge for the given pull request",
+          "operationId": "repoCancelScheduledAutoMerge",
+          "parameters": [
+            {
+              "type": "string",
+              "description": "owner of the repo",
+              "name": "owner",
+              "in": "path",
+              "required": true
+            },
+            {
+              "type": "string",
+              "description": "name of the repo",
+              "name": "repo",
+              "in": "path",
+              "required": true
+            },
+            {
+              "type": "integer",
+              "format": "int64",
+              "description": "index of the pull request to merge",
+              "name": "index",
+              "in": "path",
+              "required": true
+            }
+          ],
+          "responses": {
+            "204": {
+              "$ref": "#/responses/empty"
+            },
+            "403": {
+              "$ref": "#/responses/forbidden"
+            },
+            "404": {
+              "$ref": "#/responses/notFound"
+            },
+            "423": {
+              "$ref": "#/responses/repoArchivedError"
+            }
+          }
+        }
+      },
+      "/repos/{owner}/{repo}/actions/runs": {
+        "get": {
+          "operationId": "ListActionRuns"
+        }
+      },
+      "/repos/{owner}/{repo}/actions/runs/{run_id}/jobs": {
+        "get": {
+          "operationId": "ListActionRunJobs"
+        }
+      }
+    },
+    "definitions": {
+      "CreateIssueOption": {
+        "properties": {
+          "title": { "type": "string", "x-go-name": "Title" },
+          "body": { "type": "string", "x-go-name": "Body" }
+        }
+      },
+      "EditIssueOption": {
+        "properties": {
+          "title": { "type": "string", "x-go-name": "Title" },
+          "body": { "type": "string", "x-go-name": "Body" },
+          "state": { "type": "string", "x-go-name": "State" }
+        }
+      },
+      "Issue": {
+        "description": "Issue represents an issue in a repository",
+        "type": "object",
+        "properties": {
+          "assets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/definitions/Attachment"
+            },
+            "x-go-name": "Attachments"
+          },
+          "assignee": {
+            "$ref": "#/definitions/User"
+          },
+          "assignees": {
+            "type": "array",
+            "items": {
+              "$ref": "#/definitions/User"
+            },
+            "x-go-name": "Assignees"
+          },
+          "body": {
+            "type": "string",
+            "x-go-name": "Body"
+          },
+          "closed_at": {
+            "type": "string",
+            "format": "date-time",
+            "x-go-name": "Closed"
+          },
+          "comments": {
+            "type": "integer",
+            "format": "int64",
+            "x-go-name": "Comments"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "x-go-name": "Created"
+          },
+          "due_date": {
+            "type": "string",
+            "format": "date-time",
+            "x-go-name": "Deadline"
+          },
+          "html_url": {
+            "type": "string",
+            "x-go-name": "HTMLURL"
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64",
+            "x-go-name": "ID"
+          },
+          "is_locked": {
+            "type": "boolean",
+            "x-go-name": "IsLocked"
+          },
+          "labels": {
+            "type": "array",
+            "items": {
+              "$ref": "#/definitions/Label"
+            },
+            "x-go-name": "Labels"
+          },
+          "milestone": {
+            "$ref": "#/definitions/Milestone"
+          },
+          "number": {
+            "type": "integer",
+            "format": "int64",
+            "x-go-name": "Index"
+          },
+          "original_author": {
+            "type": "string",
+            "x-go-name": "OriginalAuthor"
+          },
+          "original_author_id": {
+            "type": "integer",
+            "format": "int64",
+            "x-go-name": "OriginalAuthorID"
+          },
+          "pin_order": {
+            "type": "integer",
+            "format": "int64",
+            "x-go-name": "PinOrder"
+          },
+          "pull_request": {
+            "$ref": "#/definitions/PullRequestMeta"
+          },
+          "ref": {
+            "type": "string",
+            "x-go-name": "Ref"
+          },
+          "repository": {
+            "$ref": "#/definitions/RepositoryMeta"
+          },
+          "state": {
+            "$ref": "#/definitions/StateType"
+          },
+          "title": {
+            "type": "string",
+            "x-go-name": "Title"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "x-go-name": "Updated"
+          },
+          "url": {
+            "type": "string",
+            "x-go-name": "URL"
+          },
+          "user": {
+            "$ref": "#/definitions/User"
+          }
+        },
+        "x-go-package": "forgejo.org/modules/structs"
+      },
+      "Label": {
+        "description": "Label a label to an issue or a pr",
+        "type": "object",
+        "properties": {
+          "color": {
+            "type": "string",
+            "x-go-name": "Color",
+            "example": "00aabb"
+          },
+          "description": {
+            "type": "string",
+            "x-go-name": "Description"
+          },
+          "exclusive": {
+            "type": "boolean",
+            "x-go-name": "Exclusive",
+            "example": false
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64",
+            "x-go-name": "ID"
+          },
+          "is_archived": {
+            "type": "boolean",
+            "x-go-name": "IsArchived",
+            "example": false
+          },
+          "name": {
+            "type": "string",
+            "x-go-name": "Name"
+          },
+          "url": {
+            "type": "string",
+            "x-go-name": "URL"
+          }
+        },
+        "x-go-package": "forgejo.org/modules/structs"
+      },
+      "PullRequest": {
+        "description": "PullRequest represents a pull request",
+        "type": "object",
+        "properties": {
+          "additions": {
+            "type": "integer",
+            "format": "int64",
+            "x-go-name": "Additions"
+          },
+          "allow_maintainer_edit": {
+            "type": "boolean",
+            "x-go-name": "AllowMaintainerEdit"
+          },
+          "assignee": {
+            "$ref": "#/definitions/User"
+          },
+          "assignees": {
+            "type": "array",
+            "items": {
+              "$ref": "#/definitions/User"
+            },
+            "x-go-name": "Assignees"
+          },
+          "base": {
+            "$ref": "#/definitions/PRBranchInfo"
+          },
+          "body": {
+            "type": "string",
+            "x-go-name": "Body"
+          },
+          "changed_files": {
+            "type": "integer",
+            "format": "int64",
+            "x-go-name": "ChangedFiles"
+          },
+          "closed_at": {
+            "type": "string",
+            "format": "date-time",
+            "x-go-name": "Closed"
+          },
+          "comments": {
+            "type": "integer",
+            "format": "int64",
+            "x-go-name": "Comments"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "x-go-name": "Created"
+          },
+          "deletions": {
+            "type": "integer",
+            "format": "int64",
+            "x-go-name": "Deletions"
+          },
+          "diff_url": {
+            "type": "string",
+            "x-go-name": "DiffURL"
+          },
+          "draft": {
+            "type": "boolean",
+            "x-go-name": "Draft"
+          },
+          "due_date": {
+            "type": "string",
+            "format": "date-time",
+            "x-go-name": "Deadline"
+          },
+          "flow": {
+            "type": "integer",
+            "format": "int64",
+            "x-go-name": "Flow"
+          },
+          "head": {
+            "$ref": "#/definitions/PRBranchInfo"
+          },
+          "html_url": {
+            "type": "string",
+            "x-go-name": "HTMLURL"
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64",
+            "x-go-name": "ID"
+          },
+          "is_locked": {
+            "type": "boolean",
+            "x-go-name": "IsLocked"
+          },
+          "labels": {
+            "type": "array",
+            "items": {
+              "$ref": "#/definitions/Label"
+            },
+            "x-go-name": "Labels"
+          },
+          "merge_base": {
+            "type": "string",
+            "x-go-name": "MergeBase"
+          },
+          "merge_commit_sha": {
+            "type": "string",
+            "x-go-name": "MergedCommitID"
+          },
+          "mergeable": {
+            "type": "boolean",
+            "x-go-name": "Mergeable"
+          },
+          "merged": {
+            "type": "boolean",
+            "x-go-name": "HasMerged"
+          },
+          "merged_at": {
+            "type": "string",
+            "format": "date-time",
+            "x-go-name": "Merged"
+          },
+          "merged_by": {
+            "$ref": "#/definitions/User"
+          },
+          "milestone": {
+            "$ref": "#/definitions/Milestone"
+          },
+          "number": {
+            "type": "integer",
+            "format": "int64",
+            "x-go-name": "Index"
+          },
+          "patch_url": {
+            "type": "string",
+            "x-go-name": "PatchURL"
+          },
+          "pin_order": {
+            "type": "integer",
+            "format": "int64",
+            "x-go-name": "PinOrder"
+          },
+          "requested_reviewers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/definitions/User"
+            },
+            "x-go-name": "RequestedReviewers"
+          },
+          "requested_reviewers_teams": {
+            "type": "array",
+            "items": {
+              "$ref": "#/definitions/Team"
+            },
+            "x-go-name": "RequestedReviewersTeams"
+          },
+          "review_comments": {
+            "description": "number of review comments made on the diff of a PR review (not including comments on commits or issues in a PR)",
+            "type": "integer",
+            "format": "int64",
+            "x-go-name": "ReviewComments"
+          },
+          "state": {
+            "$ref": "#/definitions/StateType"
+          },
+          "title": {
+            "type": "string",
+            "x-go-name": "Title"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "x-go-name": "Updated"
+          },
+          "url": {
+            "type": "string",
+            "x-go-name": "URL"
+          },
+          "user": {
+            "$ref": "#/definitions/User"
+          }
+        },
+        "x-go-package": "forgejo.org/modules/structs"
+      },
+      "PRBranchInfo": {
+        "description": "PRBranchInfo information about a branch",
+        "type": "object",
+        "properties": {
+          "label": {
+            "type": "string",
+            "x-go-name": "Name"
+          },
+          "ref": {
+            "type": "string",
+            "x-go-name": "Ref"
+          },
+          "repo": {
+            "$ref": "#/definitions/Repository"
+          },
+          "repo_id": {
+            "type": "integer",
+            "format": "int64",
+            "x-go-name": "RepoID"
+          },
+          "sha": {
+            "type": "string",
+            "x-go-name": "Sha"
+          }
+        },
+        "x-go-package": "forgejo.org/modules/structs"
+      },
+      "Repository": {
+        "description": "Repository represents a repository",
+        "type": "object",
+        "properties": {
+          "allow_fast_forward_only_merge": {
+            "type": "boolean",
+            "x-go-name": "AllowFastForwardOnly"
+          },
+          "allow_merge_commits": {
+            "type": "boolean",
+            "x-go-name": "AllowMerge"
+          },
+          "allow_rebase": {
+            "type": "boolean",
+            "x-go-name": "AllowRebase"
+          },
+          "allow_rebase_explicit": {
+            "type": "boolean",
+            "x-go-name": "AllowRebaseMerge"
+          },
+          "allow_rebase_update": {
+            "type": "boolean",
+            "x-go-name": "AllowRebaseUpdate"
+          },
+          "allow_squash_merge": {
+            "type": "boolean",
+            "x-go-name": "AllowSquash"
+          },
+          "archived": {
+            "type": "boolean",
+            "x-go-name": "Archived"
+          },
+          "archived_at": {
+            "type": "string",
+            "format": "date-time",
+            "x-go-name": "ArchivedAt"
+          },
+          "avatar_url": {
+            "type": "string",
+            "x-go-name": "AvatarURL"
+          },
+          "clone_url": {
+            "type": "string",
+            "x-go-name": "CloneURL"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "x-go-name": "Created"
+          },
+          "default_allow_maintainer_edit": {
+            "type": "boolean",
+            "x-go-name": "DefaultAllowMaintainerEdit"
+          },
+          "default_branch": {
+            "type": "string",
+            "x-go-name": "DefaultBranch"
+          },
+          "default_delete_branch_after_merge": {
+            "type": "boolean",
+            "x-go-name": "DefaultDeleteBranchAfterMerge"
+          },
+          "default_merge_style": {
+            "type": "string",
+            "x-go-name": "DefaultMergeStyle"
+          },
+          "default_update_style": {
+            "type": "string",
+            "x-go-name": "DefaultUpdateStyle"
+          },
+          "description": {
+            "type": "string",
+            "x-go-name": "Description"
+          },
+          "empty": {
+            "type": "boolean",
+            "x-go-name": "Empty"
+          },
+          "external_tracker": {
+            "$ref": "#/definitions/ExternalTracker"
+          },
+          "external_wiki": {
+            "$ref": "#/definitions/ExternalWiki"
+          },
+          "fork": {
+            "type": "boolean",
+            "x-go-name": "Fork"
+          },
+          "forks_count": {
+            "type": "integer",
+            "format": "int64",
+            "x-go-name": "Forks"
+          },
+          "full_name": {
+            "type": "string",
+            "x-go-name": "FullName"
+          },
+          "globally_editable_wiki": {
+            "type": "boolean",
+            "x-go-name": "GloballyEditableWiki"
+          },
+          "has_actions": {
+            "type": "boolean",
+            "x-go-name": "HasActions"
+          },
+          "has_issues": {
+            "type": "boolean",
+            "x-go-name": "HasIssues"
+          },
+          "has_packages": {
+            "type": "boolean",
+            "x-go-name": "HasPackages"
+          },
+          "has_projects": {
+            "type": "boolean",
+            "x-go-name": "HasProjects"
+          },
+          "has_pull_requests": {
+            "type": "boolean",
+            "x-go-name": "HasPullRequests"
+          },
+          "has_releases": {
+            "type": "boolean",
+            "x-go-name": "HasReleases"
+          },
+          "has_wiki": {
+            "description": "is the wiki enabled",
+            "type": "boolean",
+            "x-go-name": "HasWiki"
+          },
+          "has_wiki_contents": {
+            "description": "have wiki pages ever been created",
+            "type": "boolean",
+            "x-go-name": "HasWikiContents"
+          },
+          "html_url": {
+            "type": "string",
+            "x-go-name": "HTMLURL"
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64",
+            "x-go-name": "ID"
+          },
+          "ignore_whitespace_conflicts": {
+            "type": "boolean",
+            "x-go-name": "IgnoreWhitespaceConflicts"
+          },
+          "internal": {
+            "type": "boolean",
+            "x-go-name": "Internal"
+          },
+          "internal_tracker": {
+            "$ref": "#/definitions/InternalTracker"
+          },
+          "language": {
+            "type": "string",
+            "x-go-name": "Language"
+          },
+          "languages_url": {
+            "type": "string",
+            "x-go-name": "LanguagesURL"
+          },
+          "link": {
+            "type": "string",
+            "x-go-name": "Link"
+          },
+          "mirror": {
+            "type": "boolean",
+            "x-go-name": "Mirror"
+          },
+          "mirror_interval": {
+            "type": "string",
+            "x-go-name": "MirrorInterval"
+          },
+          "mirror_updated": {
+            "type": "string",
+            "format": "date-time",
+            "x-go-name": "MirrorUpdated"
+          },
+          "name": {
+            "type": "string",
+            "x-go-name": "Name"
+          },
+          "object_format_name": {
+            "description": "ObjectFormatName of the underlying git repository",
+            "type": "string",
+            "enum": [
+              "sha1",
+              "sha256"
+            ],
+            "x-go-name": "ObjectFormatName"
+          },
+          "open_issues_count": {
+            "type": "integer",
+            "format": "int64",
+            "x-go-name": "OpenIssues"
+          },
+          "open_pr_counter": {
+            "type": "integer",
+            "format": "int64",
+            "x-go-name": "OpenPulls"
+          },
+          "original_url": {
+            "type": "string",
+            "x-go-name": "OriginalURL"
+          },
+          "owner": {
+            "$ref": "#/definitions/User"
+          },
+          "parent": {
+            "$ref": "#/definitions/Repository"
+          },
+          "permissions": {
+            "$ref": "#/definitions/Permission"
+          },
+          "private": {
+            "type": "boolean",
+            "x-go-name": "Private"
+          },
+          "release_counter": {
+            "type": "integer",
+            "format": "int64",
+            "x-go-name": "Releases"
+          },
+          "repo_transfer": {
+            "$ref": "#/definitions/RepoTransfer"
+          },
+          "size": {
+            "type": "integer",
+            "format": "int64",
+            "x-go-name": "Size"
+          },
+          "ssh_url": {
+            "type": "string",
+            "x-go-name": "SSHURL"
+          },
+          "stars_count": {
+            "type": "integer",
+            "format": "int64",
+            "x-go-name": "Stars"
+          },
+          "template": {
+            "type": "boolean",
+            "x-go-name": "Template"
+          },
+          "topics": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "x-go-name": "Topics"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "x-go-name": "Updated"
+          },
+          "url": {
+            "type": "string",
+            "x-go-name": "URL"
+          },
+          "watchers_count": {
+            "type": "integer",
+            "format": "int64",
+            "x-go-name": "Watchers"
+          },
+          "website": {
+            "type": "string",
+            "x-go-name": "Website"
+          },
+          "wiki_branch": {
+            "type": "string",
+            "x-go-name": "WikiBranch"
+          },
+          "wiki_clone_url": {
+            "type": "string",
+            "x-go-name": "WikiCloneURL"
+          },
+          "wiki_ssh_url": {
+            "type": "string",
+            "x-go-name": "WikiSSHURL"
+          }
+        },
+        "x-go-package": "forgejo.org/modules/structs"
+      },
+      "MergePullRequestOption": {
+        "description": "MergePullRequestForm form for merging Pull Request",
+        "type": "object",
+        "required": [
+          "Do"
+        ],
+        "properties": {
+          "Do": {
+            "type": "string",
+            "enum": [
+              "merge",
+              "rebase",
+              "rebase-merge",
+              "squash",
+              "fast-forward-only",
+              "manually-merged"
+            ]
+          },
+          "MergeCommitID": {
+            "type": "string"
+          },
+          "MergeMessageField": {
+            "type": "string"
+          },
+          "MergeTitleField": {
+            "type": "string"
+          },
+          "delete_branch_after_merge": {
+            "type": "boolean",
+            "x-go-name": "DeleteBranchAfterMerge"
+          },
+          "force_merge": {
+            "type": "boolean",
+            "x-go-name": "ForceMerge"
+          },
+          "head_commit_id": {
+            "type": "string",
+            "x-go-name": "HeadCommitID"
+          },
+          "merge_when_checks_succeed": {
+            "type": "boolean",
+            "x-go-name": "MergeWhenChecksSucceed"
+          }
+        },
+        "x-go-name": "MergePullRequestForm",
+        "x-go-package": "forgejo.org/services/forms"
+      },
+      "CreatePullRequestOption": {
+        "description": "CreatePullRequestOption options when creating a pull request",
+        "type": "object",
+        "properties": {
+          "assignee": {
+            "type": "string",
+            "x-go-name": "Assignee"
+          },
+          "assignees": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "x-go-name": "Assignees"
+          },
+          "base": {
+            "type": "string",
+            "x-go-name": "Base"
+          },
+          "body": {
+            "type": "string",
+            "x-go-name": "Body"
+          },
+          "due_date": {
+            "type": "string",
+            "format": "date-time",
+            "x-go-name": "Deadline"
+          },
+          "head": {
+            "type": "string",
+            "x-go-name": "Head"
+          },
+          "labels": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int64"
+            },
+            "x-go-name": "Labels"
+          },
+          "milestone": {
+            "type": "integer",
+            "format": "int64",
+            "x-go-name": "Milestone"
+          },
+          "title": {
+            "type": "string",
+            "x-go-name": "Title"
+          }
+        },
+        "x-go-package": "forgejo.org/modules/structs"
+      },
+      "StateType": {
+        "description": "StateType issue state type",
+        "type": "string",
+        "x-go-package": "forgejo.org/modules/structs"
+      },
+      "ActionRun": {
+        "properties": {
+          "commit_sha": {
+            "description": "the commit sha the action run ran on",
+            "type": "string",
+            "x-go-name": "CommitSHA"
+          },
+          "workflow_id": {
+            "description": "the name of workflow file",
+            "type": "string",
+            "x-go-name": "WorkflowID"
+          },
+          "repository": {
+            "$ref": "#/definitions/Repository"
+          }
+        }
+      },
+      "ActionRunJob": {
+        "properties": {
+          "id": {
+            "description": "Identifier of this job.",
+            "type": "integer",
+            "format": "int64",
+            "x-go-name": "ID"
+          },
+          "run_id": {
+            "description": "Identifier of the workflow run this job belongs to.",
+            "type": "integer",
+            "format": "int64",
+            "x-go-name": "RunID"
+          },
+          "repo_id": {
+            "description": "the repository id",
+            "type": "integer",
+            "format": "int64",
+            "x-go-name": "RepoID"
+          },
+          "name": {
+            "description": "the action run job name",
+            "type": "string",
+            "x-go-name": "Name"
+          },
+          "status": {
+            "description": "the action run job status",
+            "type": "string",
+            "x-go-name": "Status"
+          }
+        }
+      }
+    }
+  }
+}

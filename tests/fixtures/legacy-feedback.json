@@ -1,0 +1,413 @@
+{
+  "historicalCommit": "b38128623bc913f91c00553997564ccdc3363730",
+  "receiptLost": {
+    "version": 2,
+    "revision": 8,
+    "repo": "@FIXTURE_GIT_PATH@",
+    "backend": "local",
+    "created": "2026-12-02T12:21:59.255Z",
+    "tasks": [
+      {
+        "id": 1,
+        "title": "旧账本",
+        "description": "",
+        "acceptance": [],
+        "requiredChecks": [],
+        "ownerSessionId": "lead-1",
+        "dependsOn": [],
+        "requirementsVersion": 1,
+        "feedbackVersion": 2,
+        "bindings": {
+          "implement": {
+            "childId": "91da60f6-8a8f-4015-aaaf-30d7eee0a895",
+            "name": "tf-1-implement-ea15d5",
+            "cwd": "@FIXTURE_NATIVE_PATH@",
+            "route": {
+              "provider": "test",
+              "model": "coder",
+              "reasoningEffort": "max",
+              "thresholdRatio": 0.7
+            },
+            "preset": "taskflow-implement",
+            "created": "2026-12-02T12:22:00.579Z"
+          }
+        },
+        "operations": {
+          "op0": {
+            "role": "implement",
+            "prompt": "实现",
+            "state": "accepted",
+            "phase": "start",
+            "childId": "91da60f6-8a8f-4015-aaaf-30d7eee0a895",
+            "at": "2026-12-02T12:22:00.731Z",
+            "result": {
+              "kind": "activation",
+              "name": "tf-1-implement-ea15d5",
+              "childId": "91da60f6-8a8f-4015-aaaf-30d7eee0a895",
+              "reused": false,
+              "messageId": "initial",
+              "cwd": "@FIXTURE_NATIVE_PATH@",
+              "provider": "test",
+              "model": "coder",
+              "preset": "taskflow-implement"
+            }
+          },
+          "fb-1-2": {
+            "role": "implement",
+            "prompt": "用户反馈（保留原文）\n来源主会话：lead-1（消息 m-B）\n\nLEGACY B\n\n请在当前会话按反馈继续修复；不要新建会话。\n\n[taskflow:op:fb-1-2]",
+            "state": "uncertain",
+            "phase": "continuation",
+            "childId": "91da60f6-8a8f-4015-aaaf-30d7eee0a895",
+            "at": "2026-12-02T12:22:03.416Z",
+            "error": "receipt lost"
+          }
+        },
+        "timeline": [
+          {
+            "id": 1,
+            "at": "2026-12-02T12:21:59.256Z",
+            "kind": "created",
+            "body": "旧账本"
+          },
+          {
+            "id": 2,
+            "at": "2026-12-02T12:21:59.906Z",
+            "kind": "feedback",
+            "body": "LEGACY A",
+            "source": {
+              "sessionId": "lead-1",
+              "messageId": "m-A"
+            },
+            "feedbackVersion": 1
+          },
+          {
+            "id": 3,
+            "at": "2026-12-02T12:22:00.731Z",
+            "kind": "dispatch",
+            "body": "派发 implement op0",
+            "role": "implement",
+            "operationId": "op0",
+            "childId": "91da60f6-8a8f-4015-aaaf-30d7eee0a895",
+            "phase": "start"
+          },
+          {
+            "id": 4,
+            "at": "2026-12-02T12:22:01.902Z",
+            "kind": "child_result",
+            "body": "子会话结束 op0",
+            "operationId": "op0",
+            "childId": "91da60f6-8a8f-4015-aaaf-30d7eee0a895",
+            "outcome": "completed",
+            "stopReason": "completed"
+          },
+          {
+            "id": 5,
+            "at": "2026-12-02T12:22:02.465Z",
+            "kind": "feedback",
+            "body": "LEGACY B",
+            "source": {
+              "sessionId": "lead-1",
+              "messageId": "m-B"
+            },
+            "feedbackVersion": 2
+          },
+          {
+            "id": 6,
+            "at": "2026-12-02T12:22:03.416Z",
+            "kind": "dispatch",
+            "body": "派发 implement fb-1-2",
+            "role": "implement",
+            "operationId": "fb-1-2",
+            "childId": "91da60f6-8a8f-4015-aaaf-30d7eee0a895",
+            "phase": "continuation"
+          }
+        ],
+        "pr": null,
+        "created": "2026-12-02T12:21:59.256Z",
+        "status": "implement",
+        "updated": "2026-12-02T12:22:02.465Z",
+        "worktree": "@FIXTURE_NATIVE_PATH@"
+      }
+    ],
+    "journal": [],
+    "updated": "2026-12-02T12:22:03.891Z",
+    "presets": {}
+  },
+  "backlog": {
+    "version": 2,
+    "revision": 9,
+    "repo": "@FIXTURE_GIT_PATH@",
+    "backend": "local",
+    "created": "2026-12-02T12:22:05.778Z",
+    "tasks": [
+      {
+        "id": 1,
+        "title": "旧账本",
+        "description": "",
+        "acceptance": [],
+        "requiredChecks": [],
+        "ownerSessionId": "lead-1",
+        "dependsOn": [],
+        "requirementsVersion": 1,
+        "feedbackVersion": 3,
+        "bindings": {
+          "implement": {
+            "childId": "36dca8f0-f626-46c8-b6fb-ec19d549f47d",
+            "name": "tf-1-implement-3c1870",
+            "cwd": "@FIXTURE_NATIVE_PATH@",
+            "route": {
+              "provider": "test",
+              "model": "coder",
+              "reasoningEffort": "max",
+              "thresholdRatio": 0.7
+            },
+            "preset": "taskflow-implement",
+            "created": "2026-12-02T12:22:06.969Z"
+          }
+        },
+        "operations": {
+          "op0": {
+            "role": "implement",
+            "prompt": "实现",
+            "state": "accepted",
+            "phase": "start",
+            "childId": "36dca8f0-f626-46c8-b6fb-ec19d549f47d",
+            "at": "2026-12-02T12:22:07.109Z",
+            "result": {
+              "kind": "activation",
+              "name": "tf-1-implement-3c1870",
+              "childId": "36dca8f0-f626-46c8-b6fb-ec19d549f47d",
+              "reused": false,
+              "messageId": "initial",
+              "cwd": "@FIXTURE_NATIVE_PATH@",
+              "provider": "test",
+              "model": "coder",
+              "preset": "taskflow-implement"
+            }
+          },
+          "fb-1-2": {
+            "role": "implement",
+            "prompt": "用户反馈（保留原文）\n来源主会话：lead-1（消息 m-B）\n\nLEGACY B\n\n请在当前会话按反馈继续修复；不要新建会话。\n\n[taskflow:op:fb-1-2]",
+            "state": "uncertain",
+            "phase": "continuation",
+            "childId": "36dca8f0-f626-46c8-b6fb-ec19d549f47d",
+            "at": "2026-12-02T12:22:09.685Z",
+            "error": "receipt lost"
+          }
+        },
+        "timeline": [
+          {
+            "id": 1,
+            "at": "2026-12-02T12:22:05.778Z",
+            "kind": "created",
+            "body": "旧账本"
+          },
+          {
+            "id": 2,
+            "at": "2026-12-02T12:22:06.338Z",
+            "kind": "feedback",
+            "body": "LEGACY A",
+            "source": {
+              "sessionId": "lead-1",
+              "messageId": "m-A"
+            },
+            "feedbackVersion": 1
+          },
+          {
+            "id": 3,
+            "at": "2026-12-02T12:22:07.109Z",
+            "kind": "dispatch",
+            "body": "派发 implement op0",
+            "role": "implement",
+            "operationId": "op0",
+            "childId": "36dca8f0-f626-46c8-b6fb-ec19d549f47d",
+            "phase": "start"
+          },
+          {
+            "id": 4,
+            "at": "2026-12-02T12:22:08.233Z",
+            "kind": "child_result",
+            "body": "子会话结束 op0",
+            "operationId": "op0",
+            "childId": "36dca8f0-f626-46c8-b6fb-ec19d549f47d",
+            "outcome": "completed",
+            "stopReason": "completed"
+          },
+          {
+            "id": 5,
+            "at": "2026-12-02T12:22:08.816Z",
+            "kind": "feedback",
+            "body": "LEGACY B",
+            "source": {
+              "sessionId": "lead-1",
+              "messageId": "m-B"
+            },
+            "feedbackVersion": 2
+          },
+          {
+            "id": 6,
+            "at": "2026-12-02T12:22:09.685Z",
+            "kind": "dispatch",
+            "body": "派发 implement fb-1-2",
+            "role": "implement",
+            "operationId": "fb-1-2",
+            "childId": "36dca8f0-f626-46c8-b6fb-ec19d549f47d",
+            "phase": "continuation"
+          },
+          {
+            "id": 7,
+            "at": "2026-12-02T12:22:11.033Z",
+            "kind": "feedback",
+            "body": "LEGACY C",
+            "source": {
+              "sessionId": "lead-1",
+              "messageId": "m-C"
+            },
+            "feedbackVersion": 3
+          }
+        ],
+        "pr": null,
+        "created": "2026-12-02T12:22:05.778Z",
+        "status": "implement",
+        "updated": "2026-12-02T12:22:11.033Z",
+        "worktree": "@FIXTURE_NATIVE_PATH@"
+      }
+    ],
+    "journal": [],
+    "updated": "2026-12-02T12:22:11.033Z",
+    "presets": {}
+  },
+  "repairBlocked": {
+    "version": 2,
+    "revision": 8,
+    "repo": "@FIXTURE_GIT_PATH@",
+    "backend": "local",
+    "created": "2026-12-02T12:22:12.543Z",
+    "tasks": [
+      {
+        "id": 1,
+        "title": "旧账本",
+        "description": "",
+        "acceptance": [],
+        "requiredChecks": [],
+        "ownerSessionId": "lead-1",
+        "dependsOn": [],
+        "requirementsVersion": 1,
+        "feedbackVersion": 2,
+        "bindings": {
+          "implement": {
+            "childId": "0fe5500e-7fec-431b-8f33-f0616ff09f94",
+            "name": "tf-1-implement-ec2a7b",
+            "cwd": "@FIXTURE_NATIVE_PATH@",
+            "route": {
+              "provider": "test",
+              "model": "coder",
+              "reasoningEffort": "max",
+              "thresholdRatio": 0.7
+            },
+            "preset": "taskflow-implement",
+            "created": "2026-12-02T12:22:13.752Z"
+          }
+        },
+        "operations": {
+          "op0": {
+            "role": "implement",
+            "prompt": "实现",
+            "state": "accepted",
+            "phase": "start",
+            "childId": "0fe5500e-7fec-431b-8f33-f0616ff09f94",
+            "at": "2026-12-02T12:22:13.880Z",
+            "result": {
+              "kind": "activation",
+              "name": "tf-1-implement-ec2a7b",
+              "childId": "0fe5500e-7fec-431b-8f33-f0616ff09f94",
+              "reused": false,
+              "messageId": "initial",
+              "cwd": "@FIXTURE_NATIVE_PATH@",
+              "provider": "test",
+              "model": "coder",
+              "preset": "taskflow-implement"
+            }
+          },
+          "repair-9": {
+            "role": "implement",
+            "prompt": "修复其它",
+            "state": "uncertain",
+            "phase": "continuation",
+            "childId": "0fe5500e-7fec-431b-8f33-f0616ff09f94",
+            "at": "2026-12-02T12:22:15.784Z",
+            "error": "receipt lost"
+          }
+        },
+        "timeline": [
+          {
+            "id": 1,
+            "at": "2026-12-02T12:22:12.544Z",
+            "kind": "created",
+            "body": "旧账本"
+          },
+          {
+            "id": 2,
+            "at": "2026-12-02T12:22:13.088Z",
+            "kind": "feedback",
+            "body": "LEGACY A",
+            "source": {
+              "sessionId": "lead-1",
+              "messageId": "m-A"
+            },
+            "feedbackVersion": 1
+          },
+          {
+            "id": 3,
+            "at": "2026-12-02T12:22:13.880Z",
+            "kind": "dispatch",
+            "body": "派发 implement op0",
+            "role": "implement",
+            "operationId": "op0",
+            "childId": "0fe5500e-7fec-431b-8f33-f0616ff09f94",
+            "phase": "start"
+          },
+          {
+            "id": 4,
+            "at": "2026-12-02T12:22:15.048Z",
+            "kind": "child_result",
+            "body": "子会话结束 op0",
+            "operationId": "op0",
+            "childId": "0fe5500e-7fec-431b-8f33-f0616ff09f94",
+            "outcome": "completed",
+            "stopReason": "completed"
+          },
+          {
+            "id": 5,
+            "at": "2026-12-02T12:22:15.784Z",
+            "kind": "dispatch",
+            "body": "派发 implement repair-9",
+            "role": "implement",
+            "operationId": "repair-9",
+            "childId": "0fe5500e-7fec-431b-8f33-f0616ff09f94",
+            "phase": "continuation"
+          },
+          {
+            "id": 6,
+            "at": "2026-12-02T12:22:16.793Z",
+            "kind": "feedback",
+            "body": "LEGACY B",
+            "source": {
+              "sessionId": "lead-1",
+              "messageId": "m-B"
+            },
+            "feedbackVersion": 2
+          }
+        ],
+        "pr": null,
+        "created": "2026-12-02T12:22:12.543Z",
+        "status": "implement",
+        "updated": "2026-12-02T12:22:16.793Z",
+        "worktree": "@FIXTURE_NATIVE_PATH@"
+      }
+    ],
+    "journal": [],
+    "updated": "2026-12-02T12:22:16.793Z",
+    "presets": {}
+  }
+}

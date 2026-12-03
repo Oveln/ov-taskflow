@@ -209,7 +209,7 @@ export function scenario(input: ScenarioInput = {}): WorkflowFixture {
     workflow.decisionRequests['design-request'] = { requestId: 'design-request', taskKey: task.taskKey, kind: 'design', revisionId: 'input-1', contentHash: stamp.designHash!, head: null, targetRef: task.target.targetRef, policyDigest, stamp: { ...stamp, revisionId: null, head: null }, state: 'decided', decision, createdAt: now }
   }
   if (policy.checks.length) {
-    workflow.checkPlans.checks = { planId: 'checks', taskKey: task.taskKey, revisionId: 'revision-1', stamp: { ...stamp }, policyDigest, digest: hash(policy.checks), checks: policy.checks.map(check => ({ ...check, required: true, timeoutMs: 30_000 })), createdAt: now }
+    workflow.checkPlans.checks = { planId: 'checks', taskKey: task.taskKey, revisionId: 'revision-1', stamp: { ...stamp }, policyDigest, digest: hash(policy.checks), checks: policy.checks.map(check => check.source === 'local' ? { ...check, required: true, timeoutMs: 30_000 } : { ...check, required: true, timeoutMs: null }), createdAt: now }
     for (const check of policy.checks) workflow.checkAttempts['attempt-' + check.id] = { attemptId: 'attempt-' + check.id, taskKey: task.taskKey, planId: 'checks', revisionId: 'revision-1', stamp: { ...stamp }, checkId: check.id, head, state: 'passed', exitCode: 0, outputDigest: hash('passed'), startedAt: now, completedAt: now }
   }
   Object.assign(workflow, input.workflow)

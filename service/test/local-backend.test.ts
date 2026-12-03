@@ -7,6 +7,7 @@ import { projectQuery, readProtectedDiff } from '../src/application/query.ts'
 import { repoFixture } from './helpers.ts'
 import { actor, config, createEnvelope } from './local-fixture.ts'
 import { main } from '../src/cli/main.ts'
+import { createApplication } from '../src/application/service.ts'
 
 test('local_plan_is_pure_and_uses_snapshot_allocator', async t => {
   const f = await repoFixture(t)
@@ -32,6 +33,12 @@ test('create_is_idempotent_and_status_has_no_side_effects', async t => {
   assert.equal(first.ok, true)
   const before = await store.read()
   assert.deepEqual(await createLocalTask(store, createEnvelope(), actor), first)
+  assert.equal((await store.read()).tip, before.tip)
+  const application = createApplication({ store, repository: repo, clock: { now: () => '2026-12-02T00:00:00Z' }, ids: { next: prefix => prefix + '-unused' }, workspace: null, executor: null, backends: { get: () => { throw new Error('unused') } } })
+  assert.deepEqual(await application.execute(createEnvelope(), actor), first)
+  const changedThroughService = await application.execute(createEnvelope('req-1', 'changed'), actor)
+  assert.equal(changedThroughService.ok, false)
+  if (!changedThroughService.ok) assert.equal(changedThroughService.error.code, 'request_digest_mismatch')
   assert.equal((await store.read()).tip, before.tip)
   const changed = await createLocalTask(store, createEnvelope('req-1', 'changed'), actor)
   assert.equal(changed.ok, false)
@@ -60,7 +67,7 @@ test('authorization_and_remote_backend_fail_closed', async t => {
   assert.equal(Object.keys((await store.read()).localTasks).length, 0)
   const before = await store.read()
   await assert.rejects(store.transact(before.tip, draft => { draft.config.backend = { type: 'github', owner: 'o', repository: 'r', credentialRef: 'c' } }), /capability_missing.*migration/)
-  await assert.rejects(initializeProject(repo, { ...config, backend: { type: 'github', owner: 'o', repository: 'r', credentialRef: 'c' } }, actor), /capability_missing/)
+  await assert.rejects(initializeProject(repo, { ...config, backend: { type: 'github', owner: 'o', repository: 'r', credentialRef: 'c' } }, actor), /already initialized with different configuration/)
   assert.equal((await store.read()).tip, before.tip)
 })
 

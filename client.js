@@ -65,12 +65,25 @@ window.__ModuleLoader__.load({
       artifactsTitle: '本地验收产物', loadingDiff: '正在读取固定版本 diff…',
       pickFile: '选择变更文件', pickFilePrompt: '选择文件后显示 diff',
       noRevisions: '此 Issue 尚无 PR 版本',
-      errNoRemote: 'Host 未注册 taskflow.query Remote 服务',
+      errNoConnection: '宿主未提供页面 RPC 通道（connection.rpc），无法读取 Taskflow',
+      errRpcTimeout: 'Taskflow 请求超时，宿主未在限定时间内响应',
       errQueryRejected: 'Taskflow 查询请求被拒绝', errQueryFailed: 'Taskflow 查询失败',
       prepareUnavailable: '该项目的 Taskflow 主会话暂不可用，直至恢复成功；刷新或工作区变化后会自动重试',
       errPrepareRejected: 'Taskflow 恢复请求被拒绝', errPrepareFailed: 'Taskflow 恢复失败',
       errOpenService: '宿主未提供本机打开服务', errOpenFailed: '无法打开本地产物',
       activityLabel: 'activity',
+      statusImplement: '实施中', statusReview: '待审核', statusChanges: '待修复', statusChecks: '待检查',
+      statusReady: '待合入', statusPaused: '已暂停', statusDone: '已合入', statusClosed: '已关闭', statusLegacy: '旧版待迁移',
+      allStatusesChip: '全部',
+      timeJustNow: '刚刚', timeMinuteUnit: ' 分钟前', timeHourUnit: ' 小时前', timeDayUnit: ' 天前',
+      branchLabel: '分支', worktreeLabel: '工作树', updatedPrefix: '更新于 ',
+      taskInfoTitle: '任务信息', dependenciesLabel: '依赖', requiredChecksTitle: '必需检查',
+      emptyBoardTitle: '这个项目还没有 Taskflow 任务',
+      emptyBoardHint: '在主会话里直接说需求，或运行 node scripts/taskflow.mjs task add --title "…"',
+      noAcceptance: '未设置验收标准', checkPending: '未运行',
+      reviewApprove: '通过', reviewChanges: '要求修改',
+      diagLabel: '注册状态', openBoard: '打开看板',
+      diagnosticsLabel: '诊断', resultKeysLabel: '返回字段',
     }
     const en = {
       settingsRolesLabel: 'Taskflow roles',
@@ -118,12 +131,25 @@ window.__ModuleLoader__.load({
       artifactsTitle: 'Local acceptance artifacts', loadingDiff: 'Reading the pinned revision diff…',
       pickFile: 'Pick a changed file', pickFilePrompt: 'Select a file to show its diff',
       noRevisions: 'This issue has no PR revision yet',
-      errNoRemote: 'The Host has not registered the taskflow.query remote service',
+      errNoConnection: 'The Host does not provide the page RPC carrier (connection.rpc)',
+      errRpcTimeout: 'The Taskflow request timed out; the Host did not answer in time',
       errQueryRejected: 'The Taskflow query request was refused', errQueryFailed: 'The Taskflow query failed',
       prepareUnavailable: 'The Taskflow main session for this project stays unavailable until preparation succeeds; it retries on refresh or workspace changes',
       errPrepareRejected: 'The Taskflow prepare request was refused', errPrepareFailed: 'The Taskflow prepare failed',
       errOpenService: 'The Host does not provide a local-open service', errOpenFailed: 'The local artifact could not be opened',
       activityLabel: 'activity',
+      statusImplement: 'Implementing', statusReview: 'In review', statusChanges: 'Changes requested', statusChecks: 'Checks running',
+      statusReady: 'Ready to merge', statusPaused: 'Paused', statusDone: 'Merged', statusClosed: 'Closed', statusLegacy: 'Legacy',
+      allStatusesChip: 'All',
+      timeJustNow: 'just now', timeMinuteUnit: ' min ago', timeHourUnit: ' h ago', timeDayUnit: ' d ago',
+      branchLabel: 'Branch', worktreeLabel: 'Worktree', updatedPrefix: 'updated ',
+      taskInfoTitle: 'Task info', dependenciesLabel: 'Depends on', requiredChecksTitle: 'Required checks',
+      emptyBoardTitle: 'No Taskflow task in this project yet',
+      emptyBoardHint: 'Describe the request in the lead session, or run node scripts/taskflow.mjs task add --title "…"',
+      noAcceptance: 'No acceptance criteria', checkPending: 'not run',
+      reviewApprove: 'approved', reviewChanges: 'changes requested',
+      diagLabel: 'Slot registration', openBoard: 'Open board',
+      diagnosticsLabel: 'diagnostics', resultKeysLabel: 'result keys',
     }
 
     const styles = {
@@ -157,6 +183,164 @@ window.__ModuleLoader__.load({
       status: { fontSize: '12px', color: 'var(--dsw-alias-label-secondary)' },
       error: { fontSize: '12px', color: 'var(--dsw-alias-state-error-primary)' },
       ok: { fontSize: '12px', color: 'var(--dsw-alias-state-success-primary)' },
+    }
+
+    /**
+     * Board presentation. Class-based (not inline objects) so hover, focus,
+     * responsive and keyframe rules exist at all; rendered as a component-local
+     * `<style>` element, which the client guidance allows because unmounting the
+     * component removes it. Only `--dsw-alias-*` tokens are used, so the board
+     * follows the host light/dark theme instead of freezing colors.
+     */
+    const TF_STYLES = `
+.tf-page{display:flex;flex-direction:column;gap:16px;padding:4px 2px}
+.tf-head{display:flex;align-items:flex-end;gap:12px;flex-wrap:wrap;justify-content:space-between}
+.tf-project{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.tf-project-name{font-size:15px;font-weight:600}
+.tf-field{display:flex;flex-direction:column;gap:4px;min-width:0}
+.tf-label{color:var(--dsw-alias-label-secondary);font-size:12px}
+.tf-select,.tf-input{box-sizing:border-box;padding:7px 10px;border-radius:6px;border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);font-size:13px;min-height:32px}
+.tf-select:focus-visible,.tf-input:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px}
+.tf-btn{display:inline-flex;align-items:center;gap:6px;padding:7px 12px;border-radius:6px;border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font-size:13px;cursor:pointer;transition:background .12s ease}
+.tf-btn:hover:not(:disabled){background:var(--dsw-alias-bg-layer-2)}
+.tf-btn:disabled{opacity:.55;cursor:default}
+.tf-stats{display:flex;gap:8px;flex-wrap:wrap}
+.tf-chip{display:inline-flex;align-items:center;gap:6px;padding:5px 10px;border-radius:999px;border:1px solid var(--dsw-alias-border-l1);background:transparent;color:var(--dsw-alias-label-secondary);font-size:12px;cursor:pointer;transition:background .12s ease,color .12s ease}
+.tf-chip:hover{background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary)}
+.tf-chip[aria-pressed="true"]{border-color:var(--dsw-alias-brand-primary);background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary)}
+.tf-chip-count{font-variant-numeric:tabular-nums;font-weight:600;color:var(--dsw-alias-label-primary)}
+.tf-toolbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.tf-grow{flex:1;min-width:180px}
+.tf-tabs{display:inline-flex;gap:4px;padding:3px;border-radius:8px;background:var(--dsw-alias-bg-layer-2)}
+.tf-tab{padding:6px 12px;border:0;border-radius:6px;background:transparent;color:var(--dsw-alias-label-secondary);font-size:13px;cursor:pointer}
+.tf-tab[aria-selected="true"]{background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font-weight:600}
+.tf-list{display:flex;flex-direction:column;border:1px solid var(--dsw-alias-border-l1);border-radius:8px;overflow:hidden;background:var(--dsw-alias-bg-layer-1)}
+.tf-row{display:grid;grid-template-columns:112px minmax(0,1fr) auto auto;gap:14px;align-items:center;width:100%;padding:12px 14px;border:0;border-bottom:1px solid var(--dsw-alias-border-l1);background:transparent;color:var(--dsw-alias-label-primary);text-align:left;cursor:pointer}
+.tf-row:last-child{border-bottom:0}
+.tf-row:hover{background:var(--dsw-alias-bg-layer-2)}
+.tf-row:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:-2px}
+.tf-row-main{min-width:0;display:flex;flex-direction:column;gap:2px}
+.tf-title{font-size:14px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tf-sub{color:var(--dsw-alias-label-secondary);font-size:12px}
+.tf-nowrap{white-space:nowrap}
+.tf-block{display:block}
+.tf-badge{display:inline-flex;align-items:center;gap:6px;padding:3px 8px;border-radius:999px;border:1px solid currentColor;background:transparent;font-size:12px;line-height:18px;white-space:nowrap}
+.tf-badge .tf-dot{width:6px;height:6px;border-radius:50%;background:currentColor}
+.tf-badge-ok{color:var(--dsw-alias-state-success-primary)}
+.tf-badge-warn{color:var(--dsw-alias-state-warn-primary)}
+.tf-badge-err{color:var(--dsw-alias-state-error-primary)}
+.tf-badge-info{color:var(--dsw-alias-brand-primary)}
+.tf-badge-idle{color:var(--dsw-alias-state-idle-primary)}
+.tf-sections{display:flex;flex-direction:column;gap:14px}
+.tf-card{display:flex;flex-direction:column;gap:10px;padding:14px 16px;border:1px solid var(--dsw-alias-border-l1);border-radius:8px;background:var(--dsw-alias-bg-layer-1)}
+.tf-section-title{font-size:13px;font-weight:600;color:var(--dsw-alias-label-primary)}
+.tf-rows{display:flex;flex-direction:column;gap:8px}
+.tf-row-plain{display:flex;align-items:center;justify-content:space-between;gap:12px;font-size:13px;min-width:0}
+.tf-row-plain>span:last-child{min-width:0;overflow:hidden;text-overflow:ellipsis}
+.tf-h1{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:0;font-size:18px;font-weight:650}
+.tf-id{color:var(--dsw-alias-label-secondary);font-weight:600;font-variant-numeric:tabular-nums}
+.tf-meta{display:flex;gap:14px;flex-wrap:wrap;color:var(--dsw-alias-label-secondary);font-size:12px}
+.tf-desc{margin:0;font-size:13px;line-height:1.6;color:var(--dsw-alias-label-secondary)}
+.tf-checklist{display:flex;flex-direction:column;gap:6px;margin:0;padding:0;list-style:none}
+.tf-checklist li{display:flex;gap:8px;font-size:13px;line-height:1.5}
+.tf-check-mark{color:var(--dsw-alias-state-success-primary);flex:none}
+.tf-code{padding:1px 6px;border-radius:4px;background:var(--dsw-alias-bg-layer-2);font-size:12px;overflow-wrap:anywhere}
+.tf-tl{display:flex;flex-direction:column}
+.tf-tl-item{display:grid;grid-template-columns:150px minmax(0,1fr);gap:14px;padding:8px 0}
+.tf-tl-time{color:var(--dsw-alias-label-secondary);font-size:12px;font-variant-numeric:tabular-nums}
+.tf-tl-body{position:relative;padding-left:18px;min-width:0}
+.tf-tl-body:before{content:"";position:absolute;left:0;top:6px;width:8px;height:8px;border-radius:50%;background:var(--dsw-alias-brand-primary)}
+.tf-tl-body:after{content:"";position:absolute;left:3px;top:18px;bottom:-16px;width:2px;background:var(--dsw-alias-border-l1)}
+.tf-tl-item:last-child .tf-tl-body:after{display:none}
+.tf-tl-text{font-size:13px;line-height:1.55;overflow-wrap:anywhere}
+.tf-tag{display:inline-block;padding:1px 7px;border-radius:4px;background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-secondary);font-size:11px;line-height:18px}
+.tf-split{display:grid;grid-template-columns:minmax(200px,.34fr) minmax(0,1fr);gap:16px;align-items:start}
+.tf-diff-pane{min-width:0;display:flex;flex-direction:column;gap:8px}
+.tf-diff-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.tf-diff{margin:0;padding:12px;border:1px solid var(--dsw-alias-border-l1);border-radius:8px;background:var(--dsw-alias-bg-base);max-height:60vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;line-height:1.55;color:var(--dsw-alias-label-primary);font-family:ui-monospace,SFMono-Regular,Consolas,monospace}
+.tf-file{display:flex;align-items:center;justify-content:space-between;gap:10px;width:100%;padding:8px 10px;border:1px solid var(--dsw-alias-border-l1);border-radius:6px;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);font-size:13px;text-align:left;cursor:pointer}
+.tf-file:hover{background:var(--dsw-alias-bg-layer-2)}
+.tf-file-path{min-width:0;overflow-wrap:anywhere}
+.tf-empty{display:flex;flex-direction:column;align-items:center;gap:6px;padding:36px 16px;border:1px dashed var(--dsw-alias-border-l2);border-radius:8px;color:var(--dsw-alias-label-secondary);font-size:13px;text-align:center}
+.tf-skeleton{height:44px;border:1px solid var(--dsw-alias-border-l1);border-radius:6px;background:var(--dsw-alias-bg-layer-1);animation:tf-pulse 1.4s ease-in-out infinite}
+@keyframes tf-pulse{0%,100%{opacity:.6}50%{opacity:1}}
+.tf-error{padding:10px 12px;border:1px solid currentColor;border-radius:6px;color:var(--dsw-alias-state-error-primary);font-size:13px}
+.tf-warn{color:var(--dsw-alias-state-warn-primary);font-size:12px;line-height:1.6}
+@media (max-width:720px){.tf-row{grid-template-columns:1fr auto}.tf-split{grid-template-columns:1fr}.tf-tl-item{grid-template-columns:96px minmax(0,1fr)}}
+`
+
+    /** Tab pill style shared by the settings page and the board (see the tabStyle scope bug note). */
+    const tabStyle = active => ({ padding: '7px 10px', border: '1px solid var(--dsw-alias-border-l1)', borderRadius: '4px', color: 'var(--dsw-alias-label-primary)', background: active ? 'var(--dsw-alias-bg-layer-2)' : 'transparent', cursor: 'pointer' })
+
+    /**
+     * Which slot registrations the client half actually performed, and why one
+     * failed. A slot entry whose component throws renders as an EMPTY seat with
+     * no visible error, so the settings page shows this line: it is the only
+     * diagnostics surface available when the board itself is unreachable.
+     */
+    const SLOT_STATUS = {}
+    function registerSlot(name, register) {
+      try {
+        const dispose = register()
+        SLOT_STATUS[name] = 'ok'
+        return dispose
+      } catch (error) {
+        SLOT_STATUS[name] = 'error: ' + String(error?.message ?? error)
+        return () => {}
+      }
+    }
+
+    /** Bumped on every client change: the board prints it so a stale bundle is visible at a glance. */
+    const BUILD_STAMP = '2026-11-27T17:52Z'
+    const STATUS_TONE = { implement: 'info', review: 'info', changes_requested: 'err', checks: 'warn', ready: 'ok', paused: 'idle', done: 'ok', closed: 'idle', legacy: 'idle' }
+    const STATUS_KEY = {
+      implement: 'statusImplement', review: 'statusReview', changes_requested: 'statusChanges', checks: 'statusChecks',
+      ready: 'statusReady', paused: 'statusPaused', done: 'statusDone', closed: 'statusClosed', legacy: 'statusLegacy',
+    }
+    const STATUS_ORDER = ['implement', 'review', 'changes_requested', 'checks', 'ready', 'paused', 'done', 'closed', 'legacy']
+
+    const statusLabel = (status, t) => (STATUS_KEY[status] ? t(STATUS_KEY[status]) : String(status ?? ''))
+    const statusTone = status => STATUS_TONE[status] ?? 'idle'
+    const shortId = value => (typeof value === 'string' ? value.slice(0, 8) : '')
+
+    /** Compact elapsed time without a date library; the unit copy comes from the locale. */
+    function relativeTime(value, t) {
+      const time = Date.parse(value ?? '')
+      if (!Number.isFinite(time)) return ''
+      const delta = Date.now() - time
+      if (!Number.isFinite(delta) || delta < 60000) return t('timeJustNow')
+      const minutes = Math.floor(delta / 60000)
+      if (minutes < 60) return minutes + t('timeMinuteUnit')
+      const hours = Math.floor(minutes / 60)
+      if (hours < 24) return hours + t('timeHourUnit')
+      return Math.floor(hours / 24) + t('timeDayUnit')
+    }
+
+    function StyleTag() {
+      return h('style', { key: 'tf-styles', dangerouslySetInnerHTML: { __html: TF_STYLES } })
+    }
+
+    /**
+     * Badges are element helpers, not components: they render inside list rows
+     * and detail cards where a plain element keeps the tree flat (and stays
+     * visible to the node-based test renderer, which only expands top-level
+     * function components).
+     */
+    const statusBadge = (status, t) => h('span', { className: 'tf-badge tf-badge-' + statusTone(status) },
+      h('span', { className: 'tf-dot', 'aria-hidden': true }),
+      statusLabel(status, t))
+
+    const verdictBadge = (verdict, t) => {
+      if (!verdict) return h('span', { className: 'tf-badge tf-badge-idle' }, t('pendingReview'))
+      const approved = verdict === 'APPROVE'
+      const label = approved ? t('reviewApprove') : verdict === 'REQUEST_CHANGES' ? t('reviewChanges') : String(verdict)
+      return h('span', { className: 'tf-badge tf-badge-' + (approved ? 'ok' : 'err') }, label)
+    }
+
+    const checkBadge = (exitCode, t) => {
+      if (exitCode === 0) return h('span', { className: 'tf-badge tf-badge-ok' }, t('checkPassed'))
+      if (exitCode === null || exitCode === undefined) return h('span', { className: 'tf-badge tf-badge-idle' }, t('checkPending'))
+      return h('span', { className: 'tf-badge tf-badge-err' }, t('checkFailed') + ' (' + exitCode + ')')
     }
 
     function ThresholdField(props) {
@@ -455,6 +639,11 @@ window.__ModuleLoader__.load({
           h(ThresholdField, { value: values.lead?.thresholdRatio ?? 0.6, disabled: saving || !writable, onCommit: ratio => onChange('lead', { ...values.lead, thresholdRatio: ratio }), t }),
           h('p', { style: styles.status }, t('leadTiming')),
         ),
+        h('section', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
+          h('strong', null, t('diagLabel')),
+          h('p', { style: styles.status }, ['main', 'sidebar.panellist', 'settings.section'].map(name => name + '=' + (SLOT_STATUS[name] ?? 'pending')).join(' · ')),
+          h('button', { type: 'button', style: tabStyle(false), onClick: () => { const layout = ctx?.get?.('layout'); if (layout && typeof layout.selectPanel === 'function') layout.selectPanel('taskflow') } }, t('openBoard')),
+        ),
         notice === null ? null : h('p', { style: notice.kind === 'ok' ? styles.ok : styles.error }, notice.text),
         state.catalog === null
           ? h('p', { style: styles.status },
@@ -464,17 +653,78 @@ window.__ModuleLoader__.load({
       )
     }
 
-    let remoteReady = null
+    /** Last workspace the user picked, so a session view keeps that project across mounts. */
+    let preferredWorkspaceId = null
+
+    /**
+     * Host Remote carrier shared by every generated client namespace: the gateway
+     * invokes unary methods as POST `/api/<namespace>/<method>` and this plugin
+     * reaches the same endpoints on the same carrier.
+     */
+    const TASKFLOW_RPC_CHANNEL = '/api'
+    /** A carrier that never settles must become a retryable failure, never an eternal skeleton. */
+    const TASKFLOW_RPC_TIMEOUT_MS = 20000
+
+    /**
+     * Accept both shapes a Remote carrier can hand back: the gateway's
+     * `{ ok, value }` envelope and a bare payload (`{ ok, count, tasks }` as
+     * `queryWorkspace` returns it). An unexpected shape is an explicit error
+     * carrying the fields that did arrive instead of a silently empty board.
+     */
+    function unwrapRemote(response, rejectedMessage, failedMessage) {
+      const preview = value => {
+        try { return String(JSON.stringify(value) ?? value).slice(0, 240) } catch { return String(value) }
+      }
+      if (response === null || typeof response !== 'object') {
+        throw new Error(failedMessage + '（' + typeof response + '）')
+      }
+      if (response.ok === false) {
+        const detail = response.error?.message ?? response.error
+        throw new Error((typeof detail === 'string' && detail ? detail : rejectedMessage) + ' [' + preview(response) + ']')
+      }
+      const payload = Object.prototype.hasOwnProperty.call(response, 'value') ? response.value : response
+      if (payload === null || typeof payload !== 'object') throw new Error(failedMessage + ' [' + preview(response) + ']')
+      if (payload.ok === false) {
+        const detail = payload.error?.message ?? payload.error
+        throw new Error((typeof detail === 'string' && detail ? detail : failedMessage) + ' [' + preview(payload) + ']')
+      }
+      return payload
+    }
+
+    /**
+     * Call one `taskflow/*` endpoint over the page's own RPC carrier.
+     *
+     * The board used to mount a hand-written client contribution with
+     * `ctx.remote.$mount(...)` before every call. That mount is a shared,
+     * serialized mutation on the client gateway: while an earlier mount is
+     * pending (or a duplicate package is rejected) the returned promise never
+     * settles, so the board sat on its loading skeleton forever with no error
+     * to show. The Host half already exports `taskflow/query` and
+     * `taskflow/prepare` as ordinary Typert SRC endpoints, so the page can call
+     * them on the exact carrier the gateway itself uses (`POST /api/<ns>/<m>`),
+     * with a bounded timeout that turns a stuck carrier into a retryable
+     * failure instead of a silent one.
+     */
+    async function taskflowRpc(ctx, endpoint, request, t, rejectedKey, failedKey) {
+      const rpc = ctx?.get?.('connection')?.rpc
+      if (!rpc || typeof rpc.call !== 'function') throw new Error(t('errNoConnection'))
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(new Error('timeout')), TASKFLOW_RPC_TIMEOUT_MS)
+      try {
+        const response = await rpc.call(TASKFLOW_RPC_CHANNEL, endpoint, { args: { request } }, controller.signal)
+        return unwrapRemote(response, t(rejectedKey), t(failedKey))
+      } catch (error) {
+        if (controller.signal.aborted) {
+          throw new Error(`${t('errRpcTimeout')}（${endpoint}，${Math.round(TASKFLOW_RPC_TIMEOUT_MS / 1000)}s）`)
+        }
+        throw error
+      } finally {
+        clearTimeout(timer)
+      }
+    }
 
     async function taskflowQuery(ctx, workspaceId, params = {}, t) {
-      if (remoteReady !== null) await remoteReady
-      const remote = ctx?.get?.('remote')
-      const api = remote?.taskflow
-      if (!api || typeof api.query !== 'function') throw new Error(t('errNoRemote'))
-      const response = await api.query({ workspaceId, ...params })
-      if (!response?.ok) throw new Error(response?.error?.message ?? t('errQueryRejected'))
-      if (!response.value?.ok) throw new Error(response.value?.error ?? t('errQueryFailed'))
-      return response.value
+      return taskflowRpc(ctx, 'taskflow/query', { workspaceId, ...params }, t, 'errQueryRejected', 'errQueryFailed')
     }
 
     /**
@@ -485,79 +735,7 @@ window.__ModuleLoader__.load({
      * so failures surface as a retryable hint, never as a promise of readiness.
      */
     async function taskflowPrepare(ctx, workspaceId, t) {
-      if (remoteReady !== null) await remoteReady
-      const remote = ctx?.get?.('remote')
-      const api = remote?.taskflow
-      if (!api || typeof api.prepare !== 'function') throw new Error(t('errNoRemote'))
-      const response = await api.prepare({ workspaceId })
-      if (!response?.ok) throw new Error(response?.error?.message ?? t('errPrepareRejected'))
-      if (!response.value?.ok) throw new Error(response.value?.error ?? t('errPrepareFailed'))
-      return response.value
-    }
-
-    /**
-     * The installed Host only exposes a Remote namespace to a page after a
-     * client contribution mounts it (`ctx.remote.$mount` — the step every
-     * generated `<pkg>/remote` module performs for shipped packages). Static
-     * assemblies never mount a plugin's own Host service, so `remote.taskflow`
-     * does not exist until this descriptor group is mounted. Hand-written to
-     * the shape `dsh-typert-registry#validateInvocation` and the gateway's
-     * `requireStrictInputs` accept: strict codecs carry a `create` factory and
-     * a type symbol. The client invoke path places arguments by wire name and
-     * never parses them locally — real request validation happens on the Host
-     * (SRC `src-json` codec), so the local factories only enforce JSON shape.
-     */
-    const TASKFLOW_REMOTE_CONTRIBUTION = {
-      package: 'ov-taskflow',
-      descriptors: [{
-        id: 'ov-taskflow#taskflow/query',
-        service: 'taskflow',
-        namespace: 'taskflow',
-        method: 'query',
-        invocation: { kind: 'direct' },
-        parameters: [{
-          name: 'request',
-          wire: 'request',
-          source: 'json',
-          codec: {
-            mode: 'strict',
-            typeSymbol: 'ov-taskflow/types#TaskflowQueryRequest',
-            create: () => ({ parse(value) {
-              if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new TypeError('taskflow/query 请求必须是对象')
-              return value
-            } }),
-          },
-        }],
-        result: {
-          mode: 'strict',
-          typeSymbol: 'ov-taskflow/types#TaskflowQueryResult',
-          create: () => ({ parse(value) { return value } }),
-        },
-      }, {
-        id: 'ov-taskflow#taskflow/prepare',
-        service: 'taskflow',
-        namespace: 'taskflow',
-        method: 'prepare',
-        invocation: { kind: 'direct' },
-        parameters: [{
-          name: 'request',
-          wire: 'request',
-          source: 'json',
-          codec: {
-            mode: 'strict',
-            typeSymbol: 'ov-taskflow/types#TaskflowPrepareRequest',
-            create: () => ({ parse(value) {
-              if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new TypeError('taskflow/prepare 请求必须是对象')
-              return value
-            } }),
-          },
-        }],
-        result: {
-          mode: 'strict',
-          typeSymbol: 'ov-taskflow/types#TaskflowPrepareResult',
-          create: () => ({ parse(value) { return value } }),
-        },
-      }],
+      return taskflowRpc(ctx, 'taskflow/prepare', { workspaceId }, t, 'errPrepareRejected', 'errPrepareFailed')
     }
 
     /**
@@ -579,7 +757,7 @@ window.__ModuleLoader__.load({
     }
 
     function TaskflowBoardSection(props) {
-      const { ctx, t } = props
+      const { ctx, t, sessionId } = props
       const [workspaces, setWorkspaces] = React.useState([])
       const [workspaceId, setWorkspaceId] = React.useState('')
       const [workspaceError, setWorkspaceError] = React.useState(null)
@@ -597,17 +775,11 @@ window.__ModuleLoader__.load({
       const [artifactNotice, setArtifactNotice] = React.useState(null)
       const [prepareNotice, setPrepareNotice] = React.useState(null)
 
-      const tabStyle = active => ({ padding: '7px 10px', border: '1px solid var(--dsw-alias-border-l1)', borderRadius: '4px', color: 'var(--dsw-alias-label-primary)', background: active ? 'var(--dsw-alias-bg-layer-2)' : 'transparent', cursor: 'pointer' })
-      const rowStyle = { display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) auto auto', gap: '12px', alignItems: 'center', width: '100%', padding: '10px 4px', border: 0, borderBottom: '1px solid var(--dsw-alias-border-l1)', color: 'var(--dsw-alias-label-primary)', background: 'transparent', textAlign: 'left', cursor: 'pointer' }
-      const quiet = { color: 'var(--dsw-alias-label-secondary)', fontSize: '12px' }
-      const meta = { color: 'var(--dsw-alias-label-secondary)', fontSize: '12px', whiteSpace: 'nowrap' }
-
-      // One deduplicating prepare per page lifecycle: every workspace id prepares at most once;
-      // a FAILURE drops the id so the next list change (or refresh) retries it. The set lives in
-      // this component instance, so a remount starts a fresh lifecycle.
+      // One deduplicating prepare per page lifecycle: the SELECTED workspace prepares at most
+      // once; a FAILURE drops the id so the next refresh retries it. The set lives in this
+      // component instance, so a remount starts a fresh lifecycle.
       const [prepareState] = React.useState({ seen: new Set() })
-      // force=true (refresh) skips the lifecycle dedupe: refresh is the explicit self-heal path,
-      // so it ALWAYS prepares before querying and retries a previously failed id.
+      // force=true (refresh) skips the lifecycle dedupe and retries a previously failed id.
       const ensurePrepared = async (workspaceId, { force = false } = {}) => {
         const seen = prepareState.seen
         if (!workspaceId || (!force && seen.has(workspaceId))) return
@@ -615,9 +787,9 @@ window.__ModuleLoader__.load({
         try {
           await taskflowPrepare(ctx, workspaceId, t)
           setPrepareNotice(null)
-        } catch {
+        } catch (error) {
           seen.delete(workspaceId)
-          setPrepareNotice(workspaceId)
+          setPrepareNotice({ workspaceId, message: String(error?.message ?? error) })
         }
       }
 
@@ -633,8 +805,19 @@ window.__ModuleLoader__.load({
             if (!live) return
             const items = list.getSnapshot()?.items ?? []
             setWorkspaces(items)
-            setWorkspaceId(current => items.some(item => item.workspaceId === current) ? current : (items[0]?.workspaceId ?? ''))
-            for (const item of items) void ensurePrepared(item.workspaceId)
+            setWorkspaceId(current => {
+              if (items.some(item => item.workspaceId === current)) return current
+              // A conversation-view mount knows its Session, and WorkspaceView.sessionIds
+              // links that Session to its Workspace: default to the project the user is
+              // actually in instead of the registry's first entry.
+              const linked = sessionId === undefined
+                ? undefined
+                : items.find(item => Array.isArray(item.sessionIds) && item.sessionIds.includes(sessionId))
+              const remembered = preferredWorkspaceId === null
+                ? undefined
+                : items.find(item => item.workspaceId === preferredWorkspaceId)
+              return (linked ?? remembered ?? items[0])?.workspaceId ?? ''
+            })
           }
           sync()
           const dispose = list.subscribe(sync)
@@ -647,16 +830,16 @@ window.__ModuleLoader__.load({
         }
       }, [ctx])
 
-      // Refresh self-heals: prepare first (its result only gates resolvability of the lead, the
-      // query below stays read-only), then query. A failed prepare shows the hint without
-      // blocking the board.
+      // Refresh re-arms the self-heal: the prepare runs in the BACKGROUND — it only restores the
+      // project's lead preset for later session creation and must never gate a read-only list.
+      // A failed prepare shows the hint without blocking the board.
       const refresh = async id => {
         if (!id) return
         setBoard({ status: 'loading', error: null, tasks: [] })
-        await ensurePrepared(id, { force: true })
+        void ensurePrepared(id, { force: true })
         try {
           const result = await taskflowQuery(ctx, id, {}, t)
-          setBoard({ status: 'ready', error: null, tasks: result.tasks ?? [], project: result.workspace })
+          setBoard({ status: 'ready', error: null, tasks: result.tasks ?? [], project: result.workspace, resultKeys: Object.keys(result).join(', ') })
         } catch (error) {
           setBoard({ status: 'error', error: String(error?.message ?? error), tasks: [] })
         }
@@ -669,8 +852,10 @@ window.__ModuleLoader__.load({
           return () => { live = false }
         }
         setBoard({ status: 'loading', error: null, tasks: [] })
-        ensurePrepared(workspaceId).then(() => taskflowQuery(ctx, workspaceId, {}, t)).then(result => {
-          if (live) setBoard({ status: 'ready', error: null, tasks: result.tasks ?? [], project: result.workspace })
+        // Prepare is bookkeeping for later lead sessions, never a prerequisite of this read.
+        void ensurePrepared(workspaceId)
+        taskflowQuery(ctx, workspaceId, {}, t).then(result => {
+          if (live) setBoard({ status: 'ready', error: null, tasks: result.tasks ?? [], project: result.workspace, resultKeys: Object.keys(result).join(', ') })
         }).catch(error => {
           if (live) setBoard({ status: 'error', error: String(error?.message ?? error), tasks: [] })
         })
@@ -750,9 +935,9 @@ window.__ModuleLoader__.load({
         const needle = search.trim().toLocaleLowerCase()
         return !needle || String(task.title ?? '').toLocaleLowerCase().includes(needle) || String(task.id).includes(needle)
       })
-      const workspacesList = h('label', { style: styles.field },
-        h('span', { style: styles.fieldLabel }, t('projectLabel')),
-        h('select', { style: styles.select, value: workspaceId, onChange: event => { setWorkspaceId(event.target.value); setDetail({ status: 'idle', task: null, error: null }); setView('issues') } },
+      const workspacesList = h('label', { className: 'tf-field' },
+        h('span', { className: 'tf-label' }, t('projectLabel')),
+        h('select', { className: 'tf-select', value: workspaceId, onChange: event => { preferredWorkspaceId = event.target.value; setWorkspaceId(event.target.value); setDetail({ status: 'idle', task: null, error: null }); setView('issues') } },
           workspaces.map(item => h('option', { key: item.workspaceId, value: item.workspaceId }, item.title || item.path || item.workspaceId)),
         ),
       )
@@ -760,92 +945,199 @@ window.__ModuleLoader__.load({
       if (workspaceError) return h('div', { style: styles.page }, h('p', { style: styles.error }, workspaceError))
       if (!workspaces.length && board.status !== 'loading') return h('div', { style: styles.page }, h('p', { style: styles.status }, t('noWorkspaces')))
 
+      const currentProject = workspaces.find(item => item.workspaceId === workspaceId)
+      // A conversation-view mount IS one project: the Session's own Workspace. The
+      // picker only remains for the global panel, which has no Session to derive it
+      // from.
+      const projectLine = h('div', { className: 'tf-head' },
+        h('div', { className: 'tf-project' },
+          h('span', { className: 'tf-label' }, t('projectLabel')),
+          h('strong', { className: 'tf-project-name' }, currentProject?.title || currentProject?.path || '—'),
+          h('span', { className: 'tf-sub' },
+            BUILD_STAMP + ' · ' + board.status + ' · ' + board.tasks.length + ' · ws=' + (workspaceId || '—')
+            + (board.error ? ' · err=' + String(board.error).slice(0, 160) : '')),
+        ),
+      )
       const prepareHint = prepareNotice === null ? null
-        : h('p', { style: styles.status, role: 'status' }, t('prepareUnavailable'))
+        : h('p', { className: 'tf-warn', role: 'status' },
+          t('prepareUnavailable') + (prepareNotice.message ? '（' + prepareNotice.message + '）' : ''))
 
       if (view !== 'detail') {
-        return h('div', { style: styles.page },
-          workspacesList,
-          prepareHint,
-          h('div', { style: { display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' } },
-            h('div', { role: 'tablist', style: { display: 'flex', gap: '6px' } },
-              h('button', { type: 'button', role: 'tab', 'aria-selected': view === 'issues', style: tabStyle(view === 'issues'), onClick: () => setView('issues') }, t('issuesTab')),
-              h('button', { type: 'button', role: 'tab', 'aria-selected': view === 'prs', style: tabStyle(view === 'prs'), onClick: () => setView('prs') }, t('prsTab')),
-            ),
-            h('input', { style: styles.select, type: 'search', placeholder: t('searchPlaceholder'), value: search, onChange: event => setSearch(event.target.value) }),
-            h('select', { style: styles.select, value: statusFilter, onChange: event => setStatusFilter(event.target.value), 'aria-label': t('allStatuses') },
-              h('option', { value: 'all' }, t('allStatuses')),
-              ['implement', 'review', 'changes_requested', 'checks', 'ready', 'paused', 'done', 'closed', 'legacy'].map(value => h('option', { key: value, value }, value)),
-            ),
-            h('button', { type: 'button', style: tabStyle(false), onClick: () => refresh(workspaceId) }, t('refresh')),
+        const counts = {}
+        for (const task of board.tasks) counts[task.status] = (counts[task.status] ?? 0) + 1
+        const chip = (status, label, count) => h('button', {
+          key: status ?? 'all',
+          type: 'button',
+          className: 'tf-chip',
+          'aria-pressed': statusFilter === (status ?? 'all'),
+          onClick: () => setStatusFilter(status ?? 'all'),
+        }, h('span', null, label), h('span', { className: 'tf-chip-count' }, String(count)))
+        const chips = [chip(null, t('allStatusesChip'), board.tasks.length)]
+        for (const status of STATUS_ORDER) {
+          const count = counts[status] ?? 0
+          if (count > 0 || statusFilter === status) chips.push(chip(status, statusLabel(status, t), count))
+        }
+        const rows = visibleTasks.map(task => h('button', {
+          key: task.id,
+          type: 'button',
+          role: 'listitem',
+          className: 'tf-row',
+          onClick: () => openTask(task.id, view),
+        },
+          statusBadge(task.status, t),
+          h('span', { className: 'tf-row-main' },
+            h('span', { className: 'tf-title' }, task.title),
+            h('span', { className: 'tf-sub' }, '#' + task.id + (task.owner ? ' · ' + shortId(task.owner) : '')),
           ),
-          board.status === 'loading' ? h('p', { style: styles.status }, t('loadingTasks')) : null,
-          board.status === 'error' ? h('p', { style: styles.error }, board.error) : null,
-          board.status === 'ready' && visibleTasks.length === 0 ? h('p', { style: styles.status }, t('noMatchingTasks')) : null,
-          board.status === 'ready' ? h('div', { role: 'list', 'aria-label': view === 'issues' ? t('issuesTab') : t('prsTab') },
-            visibleTasks.map(task => h('button', { key: task.id, type: 'button', role: 'listitem', style: rowStyle, onClick: () => openTask(task.id, view) },
-              h('span', null, h('strong', null, task.title), h('span', { style: { ...quiet, display: 'block' } }, 'Issue #' + task.id)),
-              h('span', { style: meta }, task.status),
-              h('span', { style: meta }, task.revisions ? 'PR #' + task.id + ' · ' + task.revisions + ' ' + t('prVersionsSuffix') : t('noPr')),
-            )),
-          ) : null,
+          h('span', { className: 'tf-sub tf-nowrap' }, task.revisions ? 'PR #' + task.id + ' · ' + task.revisions + ' ' + t('prVersionsSuffix') : t('noPr')),
+          h('span', { className: 'tf-sub tf-nowrap' }, relativeTime(task.updated, t)),
+        ))
+        const emptyList = board.status === 'empty' || (board.status === 'ready' && visibleTasks.length === 0)
+        return h('div', { className: 'tf-page' },
+          h(StyleTag, { key: 'tf-styles' }),
+          sessionId === undefined ? h('div', { className: 'tf-head' }, workspacesList) : projectLine,
+          prepareHint,
+          h('div', { className: 'tf-stats' }, chips),
+          h('div', { className: 'tf-toolbar' },
+            h('div', { role: 'tablist', className: 'tf-tabs' },
+              h('button', { type: 'button', role: 'tab', 'aria-selected': view === 'issues', className: 'tf-tab', onClick: () => setView('issues') }, t('issuesTab')),
+              h('button', { type: 'button', role: 'tab', 'aria-selected': view === 'prs', className: 'tf-tab', onClick: () => setView('prs') }, t('prsTab')),
+            ),
+            h('input', { className: 'tf-input tf-grow', type: 'search', placeholder: t('searchPlaceholder'), value: search, onChange: event => setSearch(event.target.value) }),
+            h('select', { className: 'tf-select', value: statusFilter, onChange: event => setStatusFilter(event.target.value), 'aria-label': t('allStatuses') },
+              h('option', { value: 'all' }, t('allStatuses')),
+              STATUS_ORDER.map(value => h('option', { key: value, value }, statusLabel(value, t))),
+            ),
+            h('button', { type: 'button', className: 'tf-btn', onClick: () => refresh(workspaceId) }, t('refresh')),
+          ),
+          board.status === 'loading'
+            ? h('div', { className: 'tf-list' }, [0, 1, 2].map(index => h('div', { key: index, className: 'tf-skeleton' })))
+            : null,
+          board.status === 'error' ? h('div', { className: 'tf-error', role: 'alert' }, board.error) : null,
+          emptyList
+            ? h('div', { className: 'tf-empty' },
+              h('strong', null, board.tasks.length === 0 ? t('emptyBoardTitle') : t('noMatchingTasks')),
+              board.tasks.length === 0 ? h('span', null, t('emptyBoardHint')) : null,
+              board.status === 'ready' && board.tasks.length === 0
+                ? h('span', { className: 'tf-sub' }, t('diagnosticsLabel') + ' · workspace=' + (workspaceId || '—') + ' · ' + t('resultKeysLabel') + '=' + (board.resultKeys ?? '—'))
+                : null,
+            )
+            : null,
+          board.status === 'ready' && visibleTasks.length > 0
+            ? h('div', { className: 'tf-list', role: 'list', 'aria-label': view === 'issues' ? t('issuesTab') : t('prsTab') }, rows)
+            : null,
         )
       }
 
       const task = detail.task
       const currentRevision = task?.pr?.revisions?.find(item => item.index === Number(revision))
-      const overview = task ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '14px' } },
-        h('section', null, h('h3', { style: styles.roleName }, task.title), h('p', { style: styles.intro }, task.description || t('noDescription')), h('p', { style: quiet }, t('statusPrefix') + task.status)),
-        h('section', null, h('strong', null, t('acceptanceTitle')), task.acceptance?.length ? h('ul', null, task.acceptance.map((line, index) => h('li', { key: index }, line))) : h('p', { style: quiet }, t('unsetText'))),
-        currentRevision ? h('section', null,
-          h('strong', null, t('reviewChecksTitle')),
-          h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px', marginTop: '8px' } },
+      const overview = task ? h('div', { className: 'tf-sections' },
+        h('section', { className: 'tf-card' },
+          h('div', { className: 'tf-section-title' }, t('acceptanceTitle')),
+          task.acceptance?.length
+            ? h('ul', { className: 'tf-checklist' }, task.acceptance.map((line, index) => h('li', { key: index },
+              h('span', { className: 'tf-check-mark', 'aria-hidden': true }, '✓'),
+              h('span', null, line))))
+            : h('span', { className: 'tf-sub' }, t('noAcceptance')),
+        ),
+        currentRevision ? h('section', { className: 'tf-card' },
+          h('div', { className: 'tf-section-title' }, t('reviewChecksTitle')),
+          h('div', { className: 'tf-rows' },
             currentRevision.reviewers.map(reviewer => {
               const review = currentRevision.reviews.find(item => item.reviewerId === reviewer.id)
-              return h('div', { key: reviewer.id, style: { display: 'flex', justifyContent: 'space-between', gap: '12px' } },
-                h('span', null, reviewer.name || reviewer.id), h('span', { style: quiet }, review?.verdict || t('pendingReview')))
+              return h('div', { key: reviewer.id, className: 'tf-row-plain' },
+                h('span', null, reviewer.name || reviewer.id),
+                verdictBadge(review?.verdict, t))
             }),
-            currentRevision.checks.map((check, index) => h('div', { key: check.name + index, style: { display: 'flex', justifyContent: 'space-between', gap: '12px' } },
-              h('span', null, check.name), h('span', { style: quiet }, check.exitCode === 0 ? t('checkPassed') : `${t('checkFailed')} (${check.exitCode})`))),
+            currentRevision.checks.map((check, index) => h('div', { key: check.name + index, className: 'tf-row-plain' },
+              h('span', null, check.name),
+              checkBadge(check.exitCode, t))),
           ),
         ) : null,
+        h('section', { className: 'tf-card' },
+          h('div', { className: 'tf-section-title' }, t('taskInfoTitle')),
+          h('div', { className: 'tf-rows' },
+            h('div', { className: 'tf-row-plain' }, h('span', { className: 'tf-sub' }, t('statusPrefix')), statusBadge(task.status, t)),
+            task.dependsOn?.length ? h('div', { className: 'tf-row-plain' }, h('span', { className: 'tf-sub' }, t('dependenciesLabel')), h('span', null, task.dependsOn.map(id => '#' + id).join(', '))) : null,
+            task.requiredChecks?.length ? h('div', { className: 'tf-row-plain' }, h('span', { className: 'tf-sub' }, t('requiredChecksTitle')), h('span', null, task.requiredChecks.join(', '))) : null,
+            task.worktree ? h('div', { className: 'tf-row-plain' }, h('span', { className: 'tf-sub' }, t('worktreeLabel')), h('code', { className: 'tf-code' }, task.worktree)) : null,
+            h('div', { className: 'tf-row-plain' }, h('span', { className: 'tf-sub' }, t('updatedPrefix')), h('span', null, relativeTime(task.updated, t))),
+          ),
+        ),
       ) : null
       // Timeline events persist their copy under `body` (the ledger `event()` contract, mirrored
       // verbatim by queryTask); the feedback body therefore renders here.
-      const timeline = task ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
-        task.timeline.length ? task.timeline.map((event, index) => h('div', { key: event.id || event.at + index, style: { display: 'grid', gridTemplateColumns: '150px minmax(0, 1fr)', gap: '12px', padding: '8px 0', borderBottom: '1px solid var(--dsw-alias-border-l1)' } },
-          h('span', { style: quiet }, event.at || ''), h('span', null, (event.kind || t('activityLabel')) + ': ' + (event.body ?? '')))) : h('p', { style: quiet }, t('noActivity'))) : null
-      const changes = task?.pr?.revisions?.length ? h('div', { style: { display: 'grid', gridTemplateColumns: 'minmax(180px, 0.35fr) minmax(0, 1fr)', gap: '16px', minHeight: '280px' } },
-        h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px', minWidth: 0 } },
-          h('label', { style: styles.field }, h('span', { style: styles.fieldLabel }, t('prRevisionLabel')),
-            h('select', { style: styles.select, value: revision, onChange: event => setRevision(event.target.value) }, task.pr.revisions.map(item => h('option', { key: item.index, value: String(item.index) }, 'r' + item.index + ' · ' + String(item.head).slice(0, 8)))),
+      const timeline = task ? h('div', { className: 'tf-card' },
+        task.timeline.length
+          ? h('div', { className: 'tf-tl' }, task.timeline.map((event, index) => h('div', { key: event.id || event.at + index, className: 'tf-tl-item' },
+            h('span', { className: 'tf-tl-time' }, event.at || ''),
+            h('div', { className: 'tf-tl-body' },
+              h('span', { className: 'tf-tag' }, event.kind || t('activityLabel')),
+              h('div', { className: 'tf-tl-text' }, event.body ?? '')))))
+          : h('span', { className: 'tf-sub' }, t('noActivity')),
+      ) : null
+      const changes = task?.pr?.revisions?.length ? h('div', { className: 'tf-split' },
+        h('div', { className: 'tf-sections' },
+          h('label', { className: 'tf-field' },
+            h('span', { className: 'tf-label' }, t('prRevisionLabel')),
+            h('select', { className: 'tf-select', value: revision, onChange: event => setRevision(event.target.value) },
+              task.pr.revisions.map(item => h('option', { key: item.index, value: String(item.index) }, 'r' + item.index + ' · ' + shortId(item.head)))),
           ),
-          files.map(file => h('button', { key: file.path, type: 'button', style: { ...rowStyle, gridTemplateColumns: 'minmax(0,1fr) auto', padding: '7px 2px' }, onClick: () => openDiff(file.path) },
-            h('span', null, file.path, file.previousPath ? h('span', { style: { ...quiet, display: 'block' } }, t('fromPathPrefix') + file.previousPath) : null), h('span', { style: quiet }, file.status))),
-          currentRevision?.artifacts?.length ? h('section', null, h('strong', null, t('artifactsTitle')), currentRevision.artifacts.map(item => h('button', { key: item.id, type: 'button', style: { ...rowStyle, gridTemplateColumns: 'minmax(0,1fr) auto' }, onClick: () => openArtifact(item) }, h('span', null, item.label), h('span', { style: quiet }, item.size + ' B')))) : null,
-          artifactNotice ? h('p', { style: styles.error }, artifactNotice) : null,
+          files.length
+            ? h('div', { className: 'tf-rows' }, files.map(file => h('button', { key: file.path, type: 'button', className: 'tf-file', onClick: () => openDiff(file.path) },
+              h('span', { className: 'tf-file-path' }, file.path,
+                file.previousPath ? h('span', { className: 'tf-sub tf-block' }, t('fromPathPrefix') + file.previousPath) : null),
+              h('span', { className: 'tf-tag' }, file.status))))
+            : null,
+          currentRevision?.artifacts?.length
+            ? h('section', { className: 'tf-card' },
+              h('div', { className: 'tf-section-title' }, t('artifactsTitle')),
+              currentRevision.artifacts.map(item => h('button', { key: item.id, type: 'button', className: 'tf-file', onClick: () => openArtifact(item) },
+                h('span', null, item.label),
+                h('span', { className: 'tf-sub' }, item.size + ' B'))))
+            : null,
+          artifactNotice ? h('div', { className: 'tf-error' }, artifactNotice) : null,
         ),
-        h('div', { style: { minWidth: 0, overflow: 'auto' } },
-          diff.status === 'loading' ? h('p', { style: styles.status }, t('loadingDiff')) : null,
-          diff.status === 'error' ? h('p', { style: styles.error }, diff.error) : null,
-          diff.status === 'ready' ? h('div', null,
-            h('p', { style: quiet }, (diff.value.kind || 'text') + (diff.value.reason ? ' · ' + diff.value.reason : '') + ' · ' + String(diff.value.head).slice(0, 8)),
-            diff.value.kind === 'text' ? h('pre', { style: { margin: 0, padding: '10px', border: '1px solid var(--dsw-alias-border-l1)', borderRadius: '4px', maxHeight: '60vh', overflow: 'auto', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', fontSize: '12px', color: 'var(--dsw-alias-label-primary)' } }, diff.value.patch) : null,
-          ) : h('p', { style: styles.status }, selectedPath ? t('pickFilePrompt') : t('pickFile')),
+        h('div', { className: 'tf-diff-pane' },
+          diff.status === 'loading' ? h('span', { className: 'tf-sub' }, t('loadingDiff')) : null,
+          diff.status === 'error' ? h('div', { className: 'tf-error' }, diff.error) : null,
+          diff.status === 'ready'
+            ? h('div', { className: 'tf-diff-pane' },
+              h('div', { className: 'tf-diff-head' },
+                h('span', { className: 'tf-tag' }, diff.value.kind || 'text'),
+                h('span', { className: 'tf-sub' }, (diff.value.reason ? diff.value.reason + ' · ' : '') + shortId(diff.value.head))),
+              diff.value.kind === 'text' ? h('pre', { className: 'tf-diff' }, diff.value.patch) : null)
+            : h('div', { className: 'tf-empty' }, selectedPath ? t('pickFilePrompt') : t('pickFile')),
         ),
-      ) : h('p', { style: styles.status }, t('noRevisions'))
+      ) : h('div', { className: 'tf-empty' }, t('noRevisions'))
 
-      return h('div', { style: styles.page },
-        workspacesList,
-        h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
-          h('button', { type: 'button', style: tabStyle(false), onClick: () => { setView(listView); setDetail({ status: 'idle', task: null, error: null }) } }, t('backToList')),
-          h('div', { role: 'tablist', style: { display: 'flex', gap: '6px' } },
-            [['overview', 'tabOverview'], ['timeline', 'tabTimeline'], ['changes', 'tabChanges']].map(([id, key]) => h('button', { key: id, type: 'button', role: 'tab', 'aria-selected': detailTab === id, style: tabStyle(detailTab === id), onClick: () => setDetailTab(id) }, t(key))),
+      return h('div', { className: 'tf-page' },
+        h(StyleTag, { key: 'tf-styles' }),
+        h('div', { className: 'tf-toolbar' },
+          h('button', { type: 'button', className: 'tf-btn', onClick: () => { setView(listView); setDetail({ status: 'idle', task: null, error: null }) } }, t('backToList')),
+          h('div', { role: 'tablist', className: 'tf-tabs' },
+            [['overview', 'tabOverview'], ['timeline', 'tabTimeline'], ['changes', 'tabChanges']].map(([id, key]) => h('button', { key: id, type: 'button', role: 'tab', 'aria-selected': detailTab === id, className: 'tf-tab', onClick: () => setDetailTab(id) }, t(key))),
           ),
         ),
-        detail.status === 'loading' ? h('p', { style: styles.status }, t('loadingDetail')) : null,
-        detail.status === 'error' ? h('p', { style: styles.error }, detail.error) : null,
-        detail.status === 'ready' ? (detailTab === 'overview' ? overview : detailTab === 'timeline' ? timeline : changes) : null,
+        detail.status === 'loading' ? h('span', { className: 'tf-sub' }, t('loadingDetail')) : null,
+        detail.status === 'error' ? h('div', { className: 'tf-error', role: 'alert' }, detail.error) : null,
+        detail.status === 'ready' ? h('div', { className: 'tf-sections' },
+          h('div', { className: 'tf-head' },
+            h('h1', { className: 'tf-h1' },
+              h('span', { className: 'tf-id' }, '#' + task.id),
+              h('span', null, task.title),
+              statusBadge(task.status, t)),
+          ),
+          h('div', { className: 'tf-meta' },
+            currentRevision ? h('span', null, t('branchLabel') + ' ' + (currentRevision.branch || '')) : null,
+            task.bindings && Object.keys(task.bindings).length
+              ? h('span', null, Object.values(task.bindings).map(binding => binding?.name).filter(Boolean).join(' · '))
+              : null,
+            h('span', null, t('updatedPrefix') + relativeTime(task.updated, t)),
+          ),
+          task.description ? h('p', { className: 'tf-desc' }, task.description) : null,
+          detailTab === 'overview' ? overview : detailTab === 'timeline' ? timeline : changes,
+        ) : null,
       )
     }
 
@@ -857,9 +1149,9 @@ window.__ModuleLoader__.load({
       // (`cordis/lib/index.js:1257`). The shipped settings pages declare the
       // same pair (`dsh-client-ui-settings-subagent`: `['slots','locale',
       // 'remote','remote.session','configForms']`), so this mirrors them plus
-      // `workspaces` (board picker) and `remote.taskflow` (our own mounted
-      // namespace below).
-      inject: ['slots', 'locale', 'remote', 'remote.session', 'remote.taskflow', 'configForms', 'workspaces'],
+      // `workspaces` (board picker) and `connection` (the page RPC carrier the
+      // board reads Taskflow data through — see `taskflowRpc`).
+      inject: ['slots', 'locale', 'remote', 'remote.session', 'configForms', 'workspaces', 'connection'],
       apply(ctx) {
         const t = ctx.locale.bind(LOCALE_NS)
         ctx.effect(() => ctx.locale.register(LOCALE_NS, { zh, en }), 'taskflow: dictionaries')
@@ -868,45 +1160,44 @@ window.__ModuleLoader__.load({
         // time, so a locale switch re-renders the same components localized.
         const Section = (ownerProps) => h(TaskflowRolesSection, { ...ownerProps, ctx, t })
         const Board = (ownerProps) => h(TaskflowBoardSection, { ...ownerProps, ctx, t })
-        // Mount the taskflow Remote namespace for this page's lifetime. A plugin
-        // rebuild re-registers the identical descriptors; the registry rejects a
-        // duplicate package, and the surviving registration serves the same
-        // endpoint, so a rejected remount is not an error for callers.
-        remoteReady = (async () => {
-          try {
-            const dispose = await ctx.remote.$mount(TASKFLOW_REMOTE_CONTRIBUTION)
-            ctx.effect(() => dispose, 'taskflow: remote namespace')
-            return null
-          } catch (error) {
-            const api = ctx?.get?.('remote')?.taskflow
-            if (api && typeof api.query === 'function') return null
-            return error
-          }
-        })()
+        // The board does NOT mount a client-side Remote namespace: `taskflowRpc`
+        // calls the Host's SRC endpoints on the shared `/api` carrier directly.
+        // A hand-mounted contribution used to gate every read behind the client
+        // gateway's serialized mount queue, which is exactly how the board could
+        // stay on its loading skeleton forever without an error.
         // Main panel + sidebar navigation: the shipped pattern for a plugin page
         // outside Settings (`dsh-client-ui-schedule`: `main` key + matching
         // `sidebar.panellist` row; the sidebar derives the nav entry from the
         // registration metadata and owns the button and selection).
-        ctx.slots.inject('main', () => ctx.slots.register({
+        ctx.slots.inject('main', () => registerSlot('main', () => ctx.slots.register({
           name: 'main',
           key: PANEL_ID,
           locale: LOCALE_NS,
-        }, Board))
-        ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
+        }, Board)))
+        ctx.slots.inject('sidebar.panellist', () => registerSlot('sidebar.panellist', () => ctx.slots.register({
           name: 'sidebar.panellist',
           id: PANEL_ID,
           order: 20,
           locale: LOCALE_NS,
           label: () => t('panelLabel'),
-        }, PanelIcon))
+        }, PanelIcon)))
+        // The board also rides the conversation view tab row (对话 / 轨迹 / 统计 …):
+        // `conversation.view` is the shipped seat for a registered target View.
+        ctx.slots.inject('conversation.view', () => registerSlot('conversation.view', () => ctx.slots.register({
+          name: 'conversation.view',
+          id: PANEL_ID,
+          order: 30,
+          locale: LOCALE_NS,
+          label: () => t('panelLabel'),
+        }, Board)))
         // Settings keeps the roles configuration page.
-        ctx.slots.inject('settings.section', () => ctx.slots.register({
+        ctx.slots.inject('settings.section', () => registerSlot('settings.section', () => ctx.slots.register({
           name: 'settings.section',
           id: 'taskflow-roles',
           order: 21,
           locale: LOCALE_NS,
           label: () => t('settingsRolesLabel'),
-        }, Section))
+        }, Section)))
       },
     }
   },

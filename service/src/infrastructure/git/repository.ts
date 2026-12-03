@@ -1,8 +1,13 @@
 import { realpath } from 'node:fs/promises'
-import { resolve } from 'node:path'
+import { join, resolve } from 'node:path'
 import type { RepositoryIdentity } from '../../contracts/backend.ts'
 import { git, runGit } from './runner.ts'
 export type { RepositoryIdentity } from '../../contracts/backend.ts'
+
+/** Git for Windows passes the worktree gitfile as GIT_DIR to a child with a fixed path limit. */
+export function needsSeparateCheckout(cwd: string): boolean {
+  return process.platform === 'win32' && Buffer.byteLength(join(cwd, '.git')) > 220
+}
 
 export async function locateRepository(path: string): Promise<RepositoryIdentity> {
   const cwd = await realpath(resolve(path))

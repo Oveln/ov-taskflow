@@ -1,19 +1,22 @@
 #!/usr/bin/env node
 import { randomUUID } from 'node:crypto'
-import { readFile, writeFile } from 'node:fs/promises'
+import { readFile, realpath, writeFile } from 'node:fs/promises'
 import { git } from '../infrastructure/git/runner.ts'
 import { exportHandover, acceptHandover, recoverHandover } from '../migration/handover.ts'
 import type { HandoverManifest } from '../migration/handover.ts'
 import { locateRepository, currentBranch } from '../infrastructure/git/repository.ts'
 import { GitProjectStore, initializeProject } from '../infrastructure/git/store.ts'
-import { createLocalTask } from '../backends/local/index.ts'
+import { AppClient } from './client.ts'
+import { discoverService, recoverService, startService } from '../server/lifecycle.ts'
+import { serveMcpBridge } from '../mcp/stdio.ts'
 import { projectQuery } from '../application/query.ts'
 import { parseConfig } from '../contracts/config.ts'
 import type { ActorContext } from '../contracts/model.ts'
-import { resolve } from 'node:path'
+import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { setup } from './setup.ts'
 
-export const VERSION = '0.1.0'
+export const VERSION = '0.0.1-beta.1'
 export const SUPPORTED_NODE_MAJORS: readonly number[] = [24, 26]
 export const MINIMUM_GIT: readonly number[] = [2, 31]
 
@@ -32,15 +35,18 @@ const USAGE = [
   'ov-taskflow <command> [options]',
   '',
   'Commands:',
-  '  init   [--backend local]   create the data branch and project configuration',
+  '  setup [--repo <dir>] [--skills-dir <dir>]   install skills and print MCP connection configuration',
+  '  init   [--backend local|github|forgejo] [--workflow-config <json>]   create the data branch and project configuration',
   '  task create --title <text> [--repo <dir>] [--request-id <id>]',
   '  serve  [--repo <dir>]      run the local service in the foreground',
+  '  web    [--repo <dir>]      print a one-use read-only browser link',
   '  mcp    [--repo <dir>]      connect a stdio MCP client to a running service',
   '  status [--repo <dir>]      print the bounded project summary',
   '  doctor [--repo <dir>]      verify the required Node and Git versions',
   '  migrate                    report that legacy ledger migration is unsupported in this Beta',
   '  transfer --export [--out <path>] | --accept <manifest>  export or accept a writer handover manifest',
   '  recover [--repo <dir>]     report handover readiness without claiming ownership',
+  '  recover --service [--repo <dir>]   recover runtime records after their owner has exited',
 ].join('\n')
 
 function message(error: unknown): string {
@@ -147,7 +153,9 @@ async function migrationCommand(argv: string[], io: CliIO): Promise<number> {
     return 0
   }
   if (command === 'recover') {
-    io.out(JSON.stringify(await recoverHandover(repo)))
+    if (values.filter(value => value === '--service').length > 1) throw new Error('invalid_request: duplicate service recovery flag')
+    optionsOf(values.filter(value => value !== '--service'), ['--repo'])
+    io.out(JSON.stringify(values.includes('--service') ? await recoverService(repo) : await recoverHandover(repo)))
     return 0
   }
   throw new Error('unsupported_command: ' + command)
@@ -170,6 +178,14 @@ export async function main(argv: string[], io: CliIO): Promise<number> {
   }
 
   switch (command) {
+    case 'setup':
+      try {
+        const options = optionsOf(argv.slice(1), ['--repo', '--skills-dir'])
+        if (Object.values(options).some(value => value.startsWith('--'))) throw new Error('invalid_request: setup option requires a directory')
+        if (await runDoctor(defaultToolchainProbe(), { out: () => {}, err: io.err }) !== 0) return 1
+        io.out(JSON.stringify(await setup(options['--repo'] ?? process.cwd(), options['--skills-dir']), null, 2))
+        return 0
+      } catch (error) { io.err('error: ' + message(error)); return 1 }
     case 'doctor':
       return runDoctor(defaultToolchainProbe(), io)
     case 'init':
@@ -183,10 +199,18 @@ export async function main(argv: string[], io: CliIO): Promise<number> {
       try { return await migrationCommand(argv, io) }
       catch (error) { io.err('error: ' + message(error)); return 1 }
     case 'serve':
+      try { return await serveCommand(argv, io) }
+      catch (error) { io.err('error: ' + message(error)); return 1 }
     case 'mcp':
-      io.err(`error: '${command}' is not implemented in this build; no project, workspace or remote state was changed`)
-      io.err('this command is reserved for a later implementation stage')
-      return 1
+      try { return await mcpCommand(argv, io) }
+      catch (error) { io.err('error: ' + message(error)); return 1 }
+    case 'web':
+      try {
+        const options = optionsOf(argv.slice(1), ['--repo'])
+        const endpoint = await discoverService(await locateRepository(options['--repo'] ?? process.cwd()))
+        io.out(await new AppClient(endpoint, process.env.OV_TASKFLOW_CAPABILITY ?? endpoint.controlToken).browserUrl())
+        return 0
+      } catch (error) { io.err('error: ' + message(error)); return 1 }
     default:
       io.err(`error: unknown command '${command}'`)
       io.err(USAGE)
@@ -208,13 +232,26 @@ async function localCommand(argv: string[], io: CliIO): Promise<number> {
   const command = argv[0]
   const create = command === 'task' && argv[1] === 'create'
   if (command === 'task' && !create) throw new Error('unsupported_command: expected task create')
-  const allowed = command === 'init' ? ['--repo', '--backend', '--target'] : create ? ['--repo', '--title', '--body', '--request-id'] : ['--repo', '--task', '--cursor', '--limit']
+  const allowed = command === 'init' ? ['--repo', '--backend', '--target', '--owner', '--repository', '--base-url', '--credential-ref', '--workflow-config'] : create ? ['--repo', '--title', '--body', '--request-id'] : ['--repo', '--task', '--cursor', '--limit']
   const options = optionsOf(argv.slice(create ? 2 : 1), allowed)
   const repo = await locateRepository(options['--repo'] ?? process.cwd())
   if (command === 'init') {
-    if ((options['--backend'] ?? 'local') !== 'local') throw new Error('capability_missing: only local backend is available')
+    const type = options['--backend'] ?? 'local'
+    const hasRemoteOptions = ['--owner', '--repository', '--base-url', '--credential-ref'].some(key => options[key] !== undefined)
+    if (type === 'local' && hasRemoteOptions || type === 'github' && options['--base-url'] !== undefined) throw new Error('invalid_config: options do not match the selected backend')
+    const credentialRef = options['--credential-ref'] ?? (type === 'github' ? 'gh' : 'git-credential')
+    if (type !== 'local' && credentialRef !== 'git-credential' && !(type === 'github' && credentialRef === 'gh')) throw new Error('invalid_config: unsupported local credential helper')
+    const backend = type === 'local' ? { type } : {
+      type, owner: options['--owner'], repository: options['--repository'], credentialRef,
+      ...(type === 'forgejo' ? { baseUrl: options['--base-url'] } : {}),
+    }
+    if (type === 'forgejo' && (!options['--base-url'] || new URL(options['--base-url']).protocol !== 'https:')) throw new Error('invalid_config: Forgejo requires an HTTPS base URL')
     const target = options['--target'] ?? await currentBranch(repo)
-    const config = parseConfig({ schemaVersion: 1, minimumWriterProtocol: 1, backend: { type: 'local' }, repository: { targetBranch: target }, workflow: { designRequired: true, reviewers: [{ id: 'behavior', focus: '需求、行为与边界' }, { id: 'quality', focus: '代码、测试与回归' }], checks: [{ id: 'test', source: 'local', argv: ['node', '--test'] }], acceptanceRequired: true, maxActiveTasks: 4, maxRepairRounds: 3, minimumDecisionEvidence: 'operator-attested' } })
+    const workflowPath = options['--workflow-config']
+    const workflow: unknown = workflowPath === undefined
+      ? { designRequired: true, reviewers: [{ id: 'behavior', focus: '需求、行为与边界' }, { id: 'quality', focus: '代码、测试与回归' }], checks: [{ id: 'test', source: 'local', argv: ['node', '--test'] }], acceptanceRequired: true, maxActiveTasks: 4, maxRepairRounds: 3, minimumDecisionEvidence: 'operator-attested' }
+      : JSON.parse(await readFile(workflowPath, 'utf8'))
+    const config = parseConfig({ schemaVersion: 1, minimumWriterProtocol: 1, backend, repository: { targetBranch: target }, workflow })
     io.out(JSON.stringify(await initializeProject(repo, config, operator)))
     return 0
   }
@@ -223,23 +260,70 @@ async function localCommand(argv: string[], io: CliIO): Promise<number> {
     const title = options['--title']
     if (!title?.trim()) throw new Error('invalid_request: task create requires --title')
     const requestId = options['--request-id'] ?? randomUUID()
-    const result = await createLocalTask(store, { schemaVersion: 1, requestId, expectedVersion: null, command: { kind: 'task.create', title, body: options['--body'] ?? '', target: null, acceptance: null, policy: null } }, operator)
-    if (!result.ok) { io.err(JSON.stringify(result)); return 1 }
-    io.out(JSON.stringify({ requestId, ...result }))
-    return 0
+    const service = await startService({ repository: repo })
+    try {
+      const result = await new AppClient(service).execute({ schemaVersion: 1, requestId, expectedVersion: null, command: { kind: 'task.create', title, body: options['--body'] ?? '', target: null, acceptance: null, policy: null } })
+      if (!result.ok) { io.err(JSON.stringify(result)); return 1 }
+      io.out(JSON.stringify({ requestId, ...result }))
+      return 0
+    } finally { await service.stop() }
   }
   const snapshot = await store.read()
   if (options['--task'] !== undefined) {
-    const result = projectQuery(snapshot, { kind: 'status', taskId: Number(options['--task']), cursor: null, limit: 1 }, operator)
+    const query = { kind: 'status' as const, taskId: Number(options['--task']), cursor: null, limit: 1 }
+    const result = snapshot.config.backend.type === 'local'
+      ? projectQuery(snapshot, query, operator, Date.now())
+      : await (async () => {
+        const service = await startService({ repository: repo })
+        try { return await new AppClient(service).query(query) }
+        finally { await service.stop() }
+      })()
     if (!result.ok) { io.err(JSON.stringify(result)); return 1 }
     io.out(JSON.stringify(result))
   } else {
     const offset = Number(options['--cursor'] ?? '0'), limit = Number(options['--limit'] ?? '20')
     if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isInteger(limit) || limit < 1 || limit > 100) throw new Error('invalid_request: invalid pagination')
     const tasks = Object.values(snapshot.localTasks).sort((a, b) => a.taskId - b.taskId)
-    const items = tasks.slice(offset, offset + limit).map(task => projectQuery(snapshot, { kind: 'status', taskId: task.taskId, cursor: null, limit: 1 }, operator))
+    if (snapshot.config.backend.type !== 'local') {
+      const registrations = Object.values(snapshot.managedNativeTasks ?? {}).sort((a, b) => a.taskId - b.taskId)
+      const items = registrations.slice(offset, offset + limit)
+      io.out(JSON.stringify({ projectId: snapshot.project.projectId, tip: snapshot.tip, registrations: items, cursor: offset + items.length < registrations.length ? String(offset + items.length) : null, omittedCount: Math.max(0, registrations.length - offset - items.length) }))
+      return 0
+    }
+    const items = tasks.slice(offset, offset + limit).map(task => projectQuery(snapshot, { kind: 'status', taskId: task.taskId, cursor: null, limit: 1 }, operator, Date.now()))
     io.out(JSON.stringify({ projectId: snapshot.project.projectId, tip: snapshot.tip, items, cursor: offset + items.length < tasks.length ? String(offset + items.length) : null, omittedCount: Math.max(0, tasks.length - offset - items.length) }))
   }
+  return 0
+}
+
+async function serveCommand(argv: string[], io: CliIO): Promise<number> {
+  const options = optionsOf(argv.slice(1), ['--repo', '--port'])
+  const port = Number(options['--port'] ?? 0)
+  if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('invalid_request: port must be between 0 and 65535')
+  const service = await startService({ repository: await locateRepository(options['--repo'] ?? process.cwd()), port })
+  io.out(JSON.stringify({ origin: service.origin, projectId: service.projectId, instanceNonce: service.instanceNonce, ownsProcess: service.ownsProcess }))
+  if (!service.ownsProcess) return 0
+  await new Promise<void>((resolve, reject) => {
+    const stop = () => {
+      process.off('SIGINT', stop); process.off('SIGTERM', stop)
+      void service.stop().then(resolve, reject)
+    }
+    process.once('SIGINT', stop); process.once('SIGTERM', stop)
+  })
+  return 0
+}
+
+async function mcpCommand(argv: string[], io: CliIO): Promise<number> {
+  const options = optionsOf(argv.slice(1), ['--repo'])
+  const repository = await locateRepository(options['--repo'] ?? process.cwd())
+  const endpoint = await discoverService(repository)
+  const credential = process.env.OV_TASKFLOW_CAPABILITY ?? endpoint.controlToken
+  const client = new AppClient(endpoint, credential)
+  await serveMcpBridge(client, {
+    projectId: endpoint.projectId, writerId: endpoint.writerId, actor: await client.identity(),
+    pendingDirectory: join(repository.commonDir, 'ov-taskflow', 'bridge'), trustedRoot: repository.worktree,
+    onerror: () => io.err('error: MCP transport failed'),
+  })
   return 0
 }
 
@@ -251,6 +335,7 @@ function processIO(): CliIO {
 }
 
 const invokedPath = process.argv[1]
-if (invokedPath !== undefined && pathToFileURL(resolve(invokedPath)).href === import.meta.url) {
+// npm exposes Unix executables through symlinks. Resolve the link before checking the entry.
+if (invokedPath !== undefined && pathToFileURL(await realpath(resolve(invokedPath))).href === import.meta.url) {
   process.exitCode = await main(process.argv.slice(2), processIO())
 }

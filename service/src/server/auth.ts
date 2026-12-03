@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { chmod, open, readdir, readFile, rename, rm } from 'node:fs/promises'
 import { join } from 'node:path'
+import { setTimeout as wait } from 'node:timers/promises'
 import { z } from 'zod'
 
 import type { Clock, IdSource, SecretSource } from '../contracts/commands.ts'
@@ -65,6 +66,7 @@ export function systemSecretSource(): SecretSource {
 }
 
 export class CapabilityStore {
+  private readonly assignmentIssues = new Map<string, Promise<CapabilitySecret | null>>()
   private readonly directory: string
   private readonly trustedRoot: string | undefined
   private readonly clock: Clock
@@ -129,8 +131,7 @@ export class CapabilityStore {
     ensurePrivateDirectory(this.directory, { trustedRoot: this.trustedRoot })
     assertPrivateFile(this.path(record.secretHash), { trustedRoot: this.trustedRoot })
     const path = this.path(record.secretHash)
-    const temporary = path + '.' + record.capabilityId + '.next'
-    await rm(temporary, { force: true })
+    const temporary = path + '.' + randomBytes(16).toString('hex') + '.next'
     const handle = await open(temporary, 'wx', FILE_MODE)
     try {
       await handle.writeFile(JSON.stringify(record))
@@ -138,7 +139,21 @@ export class CapabilityStore {
       await handle.close()
     }
     await this.restrict(temporary)
-    await rename(temporary, path)
+    try {
+      for (let retry = 0; ; retry++) {
+        try { await rename(temporary, path); break }
+        catch (error) {
+          // Windows file sharing can temporarily block replacement while another reader closes.
+          if (process.platform !== 'win32' || retry >= 3 || !['EPERM', 'EBUSY', 'EACCES'].some(code => isCode(error, code))) throw error
+          await wait(40 * (retry + 1))
+          ensurePrivateDirectory(this.directory, { trustedRoot: this.trustedRoot })
+          assertPrivateFile(path, { trustedRoot: this.trustedRoot })
+          assertPrivateFile(temporary, { trustedRoot: this.trustedRoot })
+        }
+      }
+    } finally {
+      await rm(temporary, { force: true })
+    }
     await this.restrict(path)
     assertPrivateFile(path, { trustedRoot: this.trustedRoot })
   }
@@ -165,6 +180,23 @@ export class CapabilityStore {
     return { capabilityId, secret, scope, issuedAt: now, expiresAt: scope.expiresAt }
   }
 
+  /** The single service writer serializes credential issuance for each assignment. */
+  async issueForAssignment(scopeInput: AssignmentScope): Promise<CapabilitySecret | null> {
+    const scope = assignmentScopeSchema.parse(scopeInput)
+    const key = hashSecret(JSON.stringify([scope.projectId, scope.writerId, scope.assignmentId]))
+    const pending = this.assignmentIssues.get(key)
+    if (pending) { await pending; return null }
+    const issuing = (async () => {
+      const existing = (await this.records()).filter(record => record.scope.assignmentId === scope.assignmentId && record.scope.projectId === scope.projectId && record.scope.writerId === scope.writerId)
+      if (existing.some(record => record.status === 'revoked')) reject('continuation_unavailable', 'assignment credential was revoked; explicit reassignment is required')
+      if (existing.length > 0) return null
+      return this.issue(scope)
+    })()
+    this.assignmentIssues.set(key, issuing)
+    try { return await issuing }
+    finally { if (this.assignmentIssues.get(key) === issuing) this.assignmentIssues.delete(key) }
+  }
+
   /** Verify a bearer token and derive the actor context exclusively from the persisted scope. */
   async verify(secret: string, context?: CapabilityVerifyContext): Promise<ActorContext> {
     if (typeof secret !== 'string' || secret.length < 32) reject('authorization_required', 'capability is not recognized')
@@ -187,8 +219,8 @@ export class CapabilityStore {
     })
   }
 
-  async hasActiveForAssignment(assignmentId: string): Promise<boolean> {
-    return (await this.activeRecords()).some((record) => record.scope.assignmentId === assignmentId)
+  async hasActiveForAssignment(assignmentId: string, context?: CapabilityVerifyContext): Promise<boolean> {
+    return (await this.activeRecords()).some(record => record.scope.assignmentId === assignmentId && (context === undefined || record.scope.projectId === context.projectId && record.scope.writerId === context.writerId))
   }
 
   /** Explicit revocation is local; a revoked token can never be re-issued by retrying prepare. */
@@ -202,6 +234,10 @@ export class CapabilityStore {
   }
 
   private async activeRecords(): Promise<CapabilityRecord[]> {
+    return (await this.records()).filter(record => record.status === 'active')
+  }
+
+  private async records(): Promise<CapabilityRecord[]> {
     ensurePrivateDirectory(this.directory, { trustedRoot: this.trustedRoot })
     let names: string[]
     try {
@@ -213,7 +249,7 @@ export class CapabilityStore {
     const records: CapabilityRecord[] = []
     for (const name of names.filter((item) => item.endsWith('.json')).sort()) {
       const record = await this.readRecord(name.slice(0, -'.json'.length))
-      if (record?.status === 'active') records.push(record)
+      if (record) records.push(record)
     }
     return records
   }

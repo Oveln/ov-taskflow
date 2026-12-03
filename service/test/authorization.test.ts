@@ -41,16 +41,16 @@ function scope(overrides: Partial<AssignmentScope> = {}): AssignmentScope {
 }
 
 function storeFixture(t: TestContext) {
-  const directory = privateDirectoryFixture(t)
+  const trustedRoot = privateDirectoryFixture(t, 'authorization-root', tmpdir())
+  const directory = privateDirectoryFixture(t, 'authorization-store', trustedRoot)
   let id = 0
   let secret = 0
   const clock = { now: () => NOW }
   const ids = { next: (prefix: string) => prefix + '-' + ++id }
   const secrets = { nextSecret: () => 'test-capability-secret-' + String(++secret).padStart(2, '0') + '-' + 'z'.repeat(40) }
-  const trustedRoot = process.cwd()
   const store = new CapabilityStore({ directory, trustedRoot, clock, ids, secrets })
   const reopen = (now = NOW) => new CapabilityStore({ directory, trustedRoot, clock: { now: () => now }, ids, secrets })
-  return { directory, clock, ids, seals: secrets, store, reopen }
+  return { directory, trustedRoot, clock, ids, seals: secrets, store, reopen }
 }
 
 function reviewEnvelope(f: ReturnType<typeof scenario>, evidenceLevel: 'host-verified' | 'assignment-scoped' | 'operator-attested' = 'assignment-scoped', requestId = 'spoofed-review-1'): CommandEnvelope {
@@ -87,9 +87,9 @@ test('capability_store_persists_only_a_hash_and_verifies_after_restart', async (
   assert.deepEqual([...actor.scopes].sort(), ['project:project', 'task:1'])
 
   await assert.rejects(() => f.reopen().verify('forged-secret-' + 'q'.repeat(40)), /authorization_required/)
-  const directoryAssessment = assessDirectoryPermissions(f.directory, { trustedRoot: process.cwd() })
+  const directoryAssessment = assessDirectoryPermissions(f.directory, { trustedRoot: f.trustedRoot })
   assert.equal(directoryAssessment.private, true, directoryAssessment.detail)
-  const fileAssessment = assessFilePermissions(join(f.directory, names[0]!), { trustedRoot: process.cwd() })
+  const fileAssessment = assessFilePermissions(join(f.directory, names[0]!), { trustedRoot: f.trustedRoot })
   assert.equal(fileAssessment.private, true, fileAssessment.detail)
   if (process.platform !== 'win32') {
     assert.equal(statSync(f.directory).mode & 0o077, 0, 'capability directory must not be group/world accessible')
@@ -107,6 +107,22 @@ test('expired_and_revoked_capabilities_are_refused', async (t) => {
   assert.equal((await f.store.verify(live.secret)).assignmentId, 'revokable-assignment')
   assert.equal(await f.store.revokeAssignment('revokable-assignment'), 1)
   await assert.rejects(() => f.store.verify(live.secret), /authorization_required/)
+})
+
+test('concurrent_assignment_issuance_returns_one_secret_and_retries_cannot_undo_revocation', async t => {
+  const f = storeFixture(t)
+  const results = await Promise.all(Array.from({ length: 3 }, () => f.store.issueForAssignment(scope())))
+  const issued = results.filter((result): result is CapabilitySecret => result !== null)
+  assert.equal(issued.length, 1)
+  assert.equal(readdirSync(f.directory).filter(name => name.endsWith('.json')).length, 1)
+  assert.equal((await f.store.verify(issued[0]!.secret)).assignmentId, scope().assignmentId)
+  assert.equal(await f.reopen().issueForAssignment(scope()), null)
+  assert.equal(await f.store.revokeAssignment(scope().assignmentId), 1)
+  await assert.rejects(() => f.reopen().issueForAssignment(scope()), /continuation_unavailable/)
+  await assert.rejects(() => f.store.verify(issued[0]!.secret), /authorization_required/)
+  const otherProject = await f.store.issueForAssignment(scope({ projectId: 'other-project' }))
+  assert.ok(otherProject)
+  assert.equal((await f.store.verify(otherProject.secret)).scopes.includes('project:other-project'), true)
 })
 
 test('handover_invalidates_the_previous_owner_capability', async (t) => {
@@ -151,7 +167,7 @@ function icacls(argv: string[]): { status: number | null; stdout: string } {
  * ACL difference for the directory versus the trusted root; otherwise this fails loudly instead of
  * skipping or relying on an unchecked inherited sandbox SID.
  */
-function untrustedCapabilityDirectory(t: TestContext): string {
+function untrustedCapabilityDirectory(t: TestContext, trustedRoot: string): string {
   if (process.platform !== 'win32') {
     const directory = mkdtempSync(join(process.cwd(), '.b3-untrusted-capability-'))
     t.after(() => rmSync(directory, { recursive: true, force: true }))
@@ -159,14 +175,14 @@ function untrustedCapabilityDirectory(t: TestContext): string {
     const assessment = assessDirectoryPermissions(directory)
     assert.equal(assessment.private, false, 'fixture must be a real untrusted directory: ' + assessment.detail)
     assert.match(assessment.detail, /group\/world permissions/i)
-    const withTrustedRoot = assessDirectoryPermissions(directory, { trustedRoot: process.cwd() })
+    const withTrustedRoot = assessDirectoryPermissions(directory, { trustedRoot })
     assert.equal(withTrustedRoot.private, false, 'POSIX does not become private by swapping trustedRoot')
     return directory
   }
   const directory = mkdtempSync(join(tmpdir(), 'taskflow-unsafe-capability-'))
   t.after(() => rmSync(directory, { recursive: true, force: true }))
   const grant = icacls([directory, '/grant', '*S-1-1-0:(OI)(CI)(W)'])
-  const assessment = assessDirectoryPermissions(directory, { trustedRoot: process.cwd() })
+  const assessment = assessDirectoryPermissions(directory, { trustedRoot })
   assert.equal(assessment.private, false, (grant.status === 0
     ? 'an explicitly granted broad write principal must make the fixture untrusted: '
     : 'the host denied the explicit DACL grant and presents no real ACL difference; it cannot construct a genuinely untrusted directory: ') + assessment.detail)
@@ -179,8 +195,8 @@ test('capability_store_rejects_an_existing_untrusted_directory', async (t) => {
   // it must be refused before issuance or verification, even if a valid-looking record exists.
   // The fixture is built per platform with real primitives and verified with the real evaluator;
   // the store must then refuse that exact directory (the standalone check is only a precondition).
-  const trustedRoot = process.cwd()
-  const directory = untrustedCapabilityDirectory(t)
+  const trustedRoot = privateDirectoryFixture(t, 'authorization-boundary', tmpdir())
+  const directory = untrustedCapabilityDirectory(t, trustedRoot)
   const crafted = 'crafted-secret-' + 'k'.repeat(40)
   writeFileSync(join(directory, createHash('sha256').update(crafted).digest('hex') + '.json'), JSON.stringify({
     schemaVersion: 1,

@@ -1,6 +1,6 @@
 import { z } from 'zod'
 
-import { branchNameSchema, checkSourceSchema, evidenceLevelSchema, idSchema } from './model.ts'
+import { branchNameSchema, evidenceLevelSchema, idSchema, nativeInstanceUrlSchema, nativeMergePolicySchema, remoteCheckRequirementSchema } from './model.ts'
 
 /** Writer protocol this build understands. Configs demanding a newer protocol are refused. */
 export const SUPPORTED_WRITER_PROTOCOL = 1
@@ -14,11 +14,10 @@ export const reviewerConfigSchema = z.strictObject({
 })
 export type ReviewerConfig = z.infer<typeof reviewerConfigSchema>
 
-export const checkConfigSchema = z.strictObject({
-  id: idSchema,
-  source: checkSourceSchema,
-  argv: z.array(z.string().min(1)).min(1),
-})
+export const checkConfigSchema = z.discriminatedUnion('source', [
+  z.strictObject({ id: idSchema, source: z.literal('local'), argv: z.array(z.string().min(1)).min(1) }),
+  z.strictObject({ id: idSchema, source: z.literal('remote'), requirement: remoteCheckRequirementSchema }),
+])
 export type CheckConfig = z.infer<typeof checkConfigSchema>
 
 /** local backend owns tasks in the data branch; no remote credentials are involved. */
@@ -35,7 +34,7 @@ export type GithubBackendConfig = z.infer<typeof githubBackendConfigSchema>
 
 export const forgejoBackendConfigSchema = z.strictObject({
   type: z.literal('forgejo'),
-  baseUrl: z.url(),
+  baseUrl: nativeInstanceUrlSchema,
   owner: idSchema,
   repository: idSchema,
   credentialRef: idSchema,
@@ -48,6 +47,15 @@ export const backendConfigSchema = z.discriminatedUnion('type', [
   forgejoBackendConfigSchema,
 ])
 export type BackendConfig = z.infer<typeof backendConfigSchema>
+export type RemoteBackendConfig = Exclude<BackendConfig, { type: 'local' }>
+
+export function remoteProjectOf(config: RemoteBackendConfig) {
+  return {
+    type: config.type,
+    instance: config.type === 'github' ? 'https://api.github.com' : new URL(config.baseUrl).href.replace(/\/$/, ''),
+    project: (config.owner + '/' + config.repository).toLowerCase(),
+  }
+}
 
 export const repositoryConfigSchema = z.strictObject({
   targetBranch: branchNameSchema,
@@ -63,6 +71,7 @@ export const workflowPolicySchema = z
     maxActiveTasks: z.number().int().min(1),
     maxRepairRounds: z.number().int().min(0),
     minimumDecisionEvidence: evidenceLevelSchema,
+    nativeMerge: nativeMergePolicySchema.optional(),
   })
   .superRefine((value, ctx) => {
     const seenReviewers = new Set<string>()

@@ -25,6 +25,7 @@ export interface AssignmentPacket {
   taskId: TaskId
   taskKey: string
   workspaceId: string | null
+  workspacePath: string
   role: Role
   reviewerId: string | null
   principalId: string
@@ -83,10 +84,12 @@ export interface AssignmentServiceDeps {
   capabilities: CapabilityStore
   workspace: WorkspacePort | null
   execute(envelope: CommandEnvelope, actor: ActorContext): Promise<CommandResult>
+  nativeView?: (snapshot: ProjectSnapshot, taskId: number) => Promise<ProjectSnapshot>
 }
 
 export interface AssignmentService {
   prepareAssignment(taskId: TaskId, role: Role, actor: ActorContext, options?: PrepareAssignmentOptions): Promise<AssignmentPacket>
+  packetForPreparedAssignment(taskId: TaskId, assignmentId: string, actor: ActorContext): Promise<AssignmentPacket>
   ackAssignment(input: AssignmentAck, actor: ActorContext): Promise<CommandResult>
 }
 
@@ -303,7 +306,7 @@ export function assignmentWaitingFor(assignment: Assignment): WaitingFor {
   return assignment.state === 'prepared' || assignment.state === 'accepted' ? 'harness_dispatch' : 'none'
 }
 
-function buildPacket(snapshot: ProjectSnapshot, task: Task, workflow: WorkflowState, assignment: Assignment, operation: Operation, capability: CapabilitySecret | null): AssignmentPacket {
+function buildPacket(snapshot: ProjectSnapshot, task: Task, workflow: WorkflowState, assignment: Assignment, operation: Operation, workspacePath: string, capability: CapabilitySecret | null): AssignmentPacket {
   const stamp = assignment.stamp ?? currentStamp(task, factsFromSnapshot(snapshot, task, workflow))
   return {
     assignmentId: assignment.assignmentId,
@@ -312,6 +315,7 @@ function buildPacket(snapshot: ProjectSnapshot, task: Task, workflow: WorkflowSt
     taskId: task.taskId,
     taskKey: task.taskKey,
     workspaceId: assignment.workspaceId ?? null,
+    workspacePath,
     role: assignment.role,
     reviewerId: assignment.reviewerId ?? null,
     principalId: assignment.principalId ?? ('actor:' + assignment.assignmentId),
@@ -521,6 +525,9 @@ export async function prepareAssignmentRecord(deps: AssignmentRecordDeps, taskId
   }
   const prepared = prepareContext(snapshot, task, workflow, role, options)
   const existing = own(workflow.assignments, prepared.assignmentId)
+  if (existing && options.sessionRef && !sameSession(existing.sessionRef, options.sessionRef)) {
+    reject('continuation_unavailable', 'assignment is already reserved for a different session')
+  }
   const existingDispatch = findDispatchOperation(snapshot.operations, prepared.assignmentId, existing)
   const actionId = workspaceActionId(prepared.assignmentId, prepared.workspaceId)
   const existingWorkspace = findWorkspaceOperation(snapshot.operations, actionId)
@@ -664,7 +671,7 @@ export async function completeAssignmentWorkspace(deps: AssignmentRecordDeps, ta
   return bound.value
 }
 
-/** Command planner for assignment.transition (ack/start/resume/fail/cancel). Prepare is record-level. */
+/** Command planner for assignment lifecycle and coordinator-attested post-creation session binding. */
 export function planAssignmentCommand(draft: ProjectSnapshot, envelope: CommandEnvelope, actorInput: ActorContext, context: PlannerContext): JsonValue {
   const command = envelope.command
   if (command.kind !== 'assignment.transition') reject('invalid_request', 'assignment planner received another command')
@@ -678,6 +685,17 @@ export function planAssignmentCommand(draft: ProjectSnapshot, envelope: CommandE
   const assignment = own(workflow.assignments, command.assignmentId)
   if (!assignment) reject('not_found', 'assignment not found')
   const now = context.now
+
+  if (command.action === 'bind_session') {
+    const actor = authorizeCoordinatorAssignment(draft, actorInput, command.taskId)
+    if (assignment.state !== 'prepared' || !assignment.stamp || !stampMatches(assignment.stamp, stamp)) reject('stale_version', 'only a current prepared assignment can bind its created session')
+    if (command.role !== assignment.role || command.sessionRef === null) reject('invalid_request', 'session binding requires the assignment role and actual session reference')
+    if (assignment.sessionRef !== null && !sameSession(assignment.sessionRef, command.sessionRef)) reject('authorization_required', 'session binding is immutable; explicit reassignment required')
+    assignment.sessionRef = command.sessionRef
+    assignment.updatedAt = now
+    emitAssignmentEvent(draft, task.taskKey, 'assignment.session_bound', stamp, now, { assignmentId: assignment.assignmentId, actorId: actor.principalId, sessionRef: command.sessionRef, evidenceLevel: 'operator-attested' }, context)
+    return { assignmentId: assignment.assignmentId, phase: assignment.state, sessionRef: assignment.sessionRef, evidenceLevel: assignment.evidenceLevel, waitingFor: 'harness_dispatch' }
+  }
 
   if (command.action === 'cancel') {
     const actor = authorizeCoordinatorAssignment(draft, actorInput, command.taskId)
@@ -882,41 +900,51 @@ export function workspacePortOf(value: unknown): WorkspacePort | null {
 }
 
 export function createAssignmentService(deps: AssignmentServiceDeps): AssignmentService {
+  async function packetForPreparedAssignment(taskId: TaskId, assignmentId: string, actorInput: ActorContext): Promise<AssignmentPacket> {
+    let after = await deps.store.read()
+    authorizeCoordinatorAssignment(after, actorInput, taskId)
+    if (deps.nativeView && own(after.managedNativeTasks ?? {}, String(taskId))) after = await deps.nativeView(after, taskId)
+    const final = requireTaskWorkflow(after, taskId)
+    const assignment = own(final.workflow.assignments, assignmentId)
+    if (!assignment) reject('not_found', 'prepared assignment not found')
+    const stamp = currentStamp(final.task, factsFromSnapshot(after, final.task, final.workflow))
+    if (!assignment.stamp || !stampMatches(assignment.stamp, stamp) || ['failed', 'cancelled'].includes(assignment.state)) reject('stale_version', 'prepared assignment is no longer dispatchable')
+    const operation = findDispatchOperation(after.operations, assignment.assignmentId, assignment)
+    if (!operation) reject('internal_error', 'prepared dispatch intent disappeared')
+    if (!deps.workspace || !assignment.workspaceId) reject('continuation_unavailable', 'prepared assignment workspace is unavailable')
+    const workspace = await deps.workspace.verify(assignment.workspaceId, stamp)
+    if (workspace.workspaceId !== assignment.workspaceId || workspace.taskId !== taskId || workspace.taskKey !== final.task.taskKey ||
+        workspace.role !== assignment.role) reject('workspace_conflict', 'prepared assignment workspace belongs to another role or task')
+    let capability: CapabilitySecret | null = null
+    if (!(await deps.capabilities.hasActiveForAssignment(assignment.assignmentId, { projectId: after.project.projectId, writerId: after.project.writerId }))) {
+      if (assignment.state !== 'prepared') reject('continuation_unavailable', 'credential unavailable for an already dispatched assignment')
+      capability = await deps.capabilities.issueForAssignment({
+        projectId: after.project.projectId, taskId: final.task.taskId, taskKey: final.task.taskKey,
+        role: assignment.role, assignmentId: assignment.assignmentId,
+        principalId: assignment.principalId ?? ('actor:' + assignment.assignmentId), reviewerId: assignment.reviewerId ?? null,
+        writerId: after.project.writerId, sessionRef: assignment.sessionRef, evidenceLevel: assignment.evidenceLevel,
+        stamp: assignment.stamp, expiresAt: null,
+      })
+    }
+    return buildPacket(after, final.task, final.workflow, assignment, operation, workspace.cwd, capability)
+  }
   return {
+    packetForPreparedAssignment,
     async prepareAssignment(taskId, roleInput, actorInput, options = {}) {
       const actorParsed = actorContextSchema.safeParse(actorInput)
       if (!actorParsed.success) reject('authorization_required', 'unsupported actor context')
       const role = roleSchema.parse(roleInput)
       if (deps.workspace === null) reject('capability_missing', 'verified workspace service is unavailable')
       const record = await prepareAssignmentRecord({ store: deps.store, clock: deps.clock, ids: deps.ids, workspace: deps.workspace }, taskId, role, actorParsed.data, options)
-      const after = await deps.store.read()
-      const final = requireTaskWorkflow(after, taskId)
-      const assignment = own(final.workflow.assignments, record.assignment.assignmentId)
-      if (!assignment) reject('internal_error', 'prepared assignment disappeared')
-      const operation = findDispatchOperation(after.operations, assignment.assignmentId, assignment)
-      if (!operation) reject('internal_error', 'prepared dispatch intent disappeared')
-      let capability: CapabilitySecret | null = null
-      if (!(await deps.capabilities.hasActiveForAssignment(assignment.assignmentId))) {
-        capability = await deps.capabilities.issue({
-          projectId: after.project.projectId,
-          taskId: final.task.taskId,
-          taskKey: final.task.taskKey,
-          role: assignment.role,
-          assignmentId: assignment.assignmentId,
-          principalId: assignment.principalId ?? ('actor:' + assignment.assignmentId),
-          reviewerId: assignment.reviewerId ?? null,
-          writerId: after.project.writerId,
-          sessionRef: assignment.sessionRef,
-          evidenceLevel: assignment.evidenceLevel,
-          stamp: assignment.stamp ?? record.assignment.stamp!,
-          expiresAt: null,
-        })
-      }
-      return buildPacket(after, final.task, final.workflow, assignment, operation, capability)
+      return packetForPreparedAssignment(taskId, record.assignment.assignmentId, actorParsed.data)
     },
 
     async ackAssignment(input, actorInput) {
-      const snapshot = await deps.store.read()
+      let snapshot = await deps.store.read()
+      if (deps.nativeView && own(snapshot.managedNativeTasks ?? {}, String(input.taskId))) {
+        if (!actorInput.scopes.includes('task:' + input.taskId)) reject('authorization_required', 'native assignment acknowledgment requires exact task scope')
+        snapshot = await deps.nativeView(snapshot, input.taskId)
+      }
       const { task, workflow } = requireTaskWorkflow(snapshot, input.taskId)
       const assignment = own(workflow.assignments, input.assignmentId)
       if (!assignment) reject('not_found', 'assignment not found')

@@ -18,6 +18,7 @@ import {
   oidSchema,
   roleSchema,
   sessionRefSchema,
+  signedCheckoutAttestationSchema,
   taskIdSchema,
   timestampSchema,
   taskKeySchema,
@@ -25,7 +26,7 @@ import {
   waitingForSchema,
   workflowPhaseSchema,
 } from './model.ts'
-import type { BackendRegistry, GitProjectStore } from './backend.ts'
+import type { BackendRegistry, GitProjectStore, RepositoryIdentity } from './backend.ts'
 import { workflowPolicySchema } from './config.ts'
 
 export const errorCodeSchema = z.enum([
@@ -181,7 +182,7 @@ const feedbackCommand = z.strictObject({
   targetRole: roleSchema,
 })
 
-export const assignmentActionSchema = z.enum(['prepare', 'ack', 'start', 'resume', 'fail', 'cancel'])
+export const assignmentActionSchema = z.enum(['prepare', 'bind_session', 'ack', 'start', 'resume', 'fail', 'cancel'])
 export type AssignmentAction = z.infer<typeof assignmentActionSchema>
 
 /**
@@ -257,10 +258,18 @@ const decisionRecordCommand = z.strictObject({
   kind: z.literal('decision.record'),
   taskId: taskIdSchema,
   requestId: idSchema,
+  targetWorktreeId: contentHashSchema.optional(),
+  nativeMergeTargetHash: contentHashSchema.optional(),
   verdict: z.enum(['approved', 'rejected']),
   evidence: z.string().min(1),
   evidenceLevel: evidenceLevelSchema,
 })
+
+const mergePrepareCommand = z.strictObject({ kind: z.literal('merge.prepare'), taskId: taskIdSchema })
+const deliveryPublishCommand = z.strictObject({ kind: z.literal('delivery.publish'), taskId: taskIdSchema })
+const pullRequestPublishCommand = z.strictObject({ kind: z.literal('pull_request.publish'), taskId: taskIdSchema })
+const taskSyncCommand = z.strictObject({ kind: z.literal('task.sync'), taskId: taskIdSchema })
+const mergeRunCommand = z.strictObject({ kind: z.literal('merge.run'), taskId: taskIdSchema, decisionRequestId: idSchema })
 
 const checkRunCommand = z.strictObject({
   kind: z.literal('check.run'),
@@ -269,6 +278,14 @@ const checkRunCommand = z.strictObject({
   planId: idSchema,
   checkId: idSchema.nullable(),
   attemptId: idSchema.nullable(),
+})
+const checkSyncCommand = z.strictObject({
+  kind: z.literal('check.sync'),
+  taskId: taskIdSchema,
+  revisionId: idSchema,
+  planId: idSchema,
+  checkId: idSchema,
+  attestation: signedCheckoutAttestationSchema.nullable(),
 })
 
 const controlCommand = z.strictObject({
@@ -287,15 +304,21 @@ export const commandSchema = z
   .discriminatedUnion('kind', [
     taskCreateCommand,
     taskAdoptCommand,
+    taskSyncCommand,
     taskUpdateCommand,
     feedbackCommand,
     assignmentTransitionCommand,
     designSubmitCommand,
     deliverySubmitCommand,
+    deliveryPublishCommand,
+    pullRequestPublishCommand,
     reviewSubmitCommand,
     acceptanceSubmitCommand,
+    mergePrepareCommand,
+    mergeRunCommand,
     decisionRecordCommand,
     checkRunCommand,
+    checkSyncCommand,
     controlCommand,
     advanceCommand,
   ])
@@ -340,6 +363,10 @@ export function parseCommand(value: unknown): CommandEnvelope {
 // ---------------------------------------------------------------------------
 
 export const querySchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('discover'), state: z.enum(['all', 'open', 'closed']), cursor: idSchema.nullable(), limit: z.number().int().min(1).max(100) }),
+  z.strictObject({ kind: z.literal('tasks'), cursor: idSchema.nullable(), limit: z.number().int().min(1).max(100) }),
+  z.strictObject({ kind: z.literal('evidence'), taskId: taskIdSchema, section: z.enum(['designs', 'decisions', 'deliveries', 'reviews', 'findings', 'checks', 'acceptance']), cursor: idSchema.nullable(), limit: z.number().int().min(1).max(100) }),
+  z.strictObject({ kind: z.literal('operation'), taskId: taskIdSchema, operationId: idSchema }),
   z.strictObject({ kind: z.literal('status'), taskId: taskIdSchema, cursor: idSchema.nullable(), limit: z.number().int().min(1).max(100) }),
   z.strictObject({ kind: z.literal('context'), taskId: taskIdSchema, assignmentId: idSchema }),
   z.strictObject({ kind: z.literal('diff'), taskId: taskIdSchema, revisionId: idSchema.nullable(), cursor: idSchema.nullable(), limit: z.number().int().min(1).max(100) }),
@@ -378,10 +405,12 @@ export interface SecretSource {
  * B1 / B3; until then they stay opaque generics so this package does not invent their contracts.
  */
 export interface ApplicationDeps<TWorkspace = unknown, TExecutor = unknown> {
+  branchPublisher?: import('./backend.ts').BranchPublicationExecutor
   store: GitProjectStore
   backends: BackendRegistry
   workspace: TWorkspace
   executor: TExecutor
+  repository?: RepositoryIdentity
   clock: Clock
   ids: IdSource
 }

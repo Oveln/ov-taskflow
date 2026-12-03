@@ -18,6 +18,7 @@ try {
     process.stdout.write(`Taskflow — 本地任务与 PR\n\n  init [--backend local]\n  task add --title TEXT [--input JSON]\n  task list | task get ID\n  publish ID --input JSON\n  feedback ID --input JSON\n  review ID --input JSON\n  finding ID --input JSON\n  check ID --input JSON   argv 实际执行，退出码由执行器产生，不可直接上报\n  query [ID]\n  diff ID --revision N --path PATH\n  pause ID | resume ID\n  doctor\n\n业务状态由审核、问题和检查推导；task set 不允许直接改状态或伪造批准。\n检查通过必须来自真实执行；CLI 不接收捏造的检查结果或用户授权。\n用户只与主 Session 沟通，Issues/PR 页面用于查看。\n`)
   } else {
     const flow = new Taskflow(flags.repo || process.cwd())
+    flow.store.assertLegacyWriter()
     switch (command) {
       case 'init':
         if (flags.backend && flags.backend !== 'local') throw new Error('当前版本只支持本地 local 后端，无需远端仓库')

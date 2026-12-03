@@ -184,7 +184,7 @@ test('rejects_duplicate_check_ids_in_policy_override', () => {
   const duplicated = workflowPolicy({
     checks: [
       { id: 'test', source: 'local', argv: ['node', '--test'] },
-      { id: 'test', source: 'remote', argv: ['npm', 'test'] },
+      { id: 'test', source: 'remote', requirement: { instance: 'https://api.github.com', project: 'owner/repo', name: 'tests', kind: 'check-run', trustedSource: { provider: 'github', appId: '10', workflowId: '20' }, revisionKind: 'head' } },
     ],
   })
   for (const route of POLICY_ROUTES) {

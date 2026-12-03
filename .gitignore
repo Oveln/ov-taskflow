@@ -16,6 +16,7 @@ dist/
 *.log
 tmp/
 .tmp/
+.release/
 
 # OS junk
 Thumbs.db

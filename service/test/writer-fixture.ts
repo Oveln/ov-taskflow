@@ -2,14 +2,14 @@ import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { locateRepository } from '../src/infrastructure/git/repository.ts'
 import { GitProjectStore } from '../src/infrastructure/git/store.ts'
-import { waitForFile } from './process-fixture.ts'
+import { publishBarrier, waitForFile } from './process-fixture.ts'
 import { createLocalTask } from '../src/backends/local/index.ts'
 import { actor, createEnvelope } from './local-fixture.ts'
 const [root, barrier, id, mode] = process.argv.slice(2)
 if (!root || !barrier || !id) throw new Error('worker arguments missing')
 const store = await GitProjectStore.open(await locateRepository(root))
 let snapshot = await store.read()
-writeFileSync(join(barrier, id + '.ready'), JSON.stringify({ pid: process.pid, tip: snapshot.tip }))
+publishBarrier(join(barrier, id + '.ready'), JSON.stringify({ pid: process.pid, tip: snapshot.tip }))
 await waitForFile(join(barrier, 'go'))
 if (mode === 'task-create') {
   const result = await createLocalTask(store, createEnvelope('concurrent-' + id, 'writer-' + id), actor)

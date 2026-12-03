@@ -1,6 +1,6 @@
 {
   "name": "ov-taskflow",
-  "version": "0.1.0",
+  "version": "0.0.1-beta.1",
   "private": true,
   "type": "module",
   "description": "Multi-task parallel development orchestration: design -> confirm -> implement <-> review -> instance -> merge",
@@ -13,6 +13,7 @@
   },
   "files": [
     "lib",
+    "adapters",
     "client.js",
     "cordis.patch.yml",
     "scripts",
@@ -24,12 +25,15 @@
     "@deepseek-ai/cordis": "*",
     "@deepseek-ai/dsh-tools": "*",
     "@deepseek-ai/dsh-typert-protocol": "*",
-    "@deepseek-ai/schemastery": "*"
+    "@deepseek-ai/schemastery": "*",
+    "ov-taskflow-service": "0.0.1-beta.1"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/cordis": { "optional": true },
     "@deepseek-ai/dsh-tools": { "optional": true },
-    "@deepseek-ai/schemastery": { "optional": true }
+    "@deepseek-ai/dsh-typert-protocol": { "optional": true },
+    "@deepseek-ai/schemastery": { "optional": true },
+    "ov-taskflow-service": { "optional": true }
   },
   "dsh": {
     "bundle": {

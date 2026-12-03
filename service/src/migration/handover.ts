@@ -5,8 +5,9 @@ import { join } from 'node:path'
 import type { RepositoryIdentity } from '../contracts/backend.ts'
 import type { Oid, Operation, OperationState } from '../contracts/model.ts'
 import { oidSchema, operationSchema } from '../contracts/model.ts'
+import { verifyArtifact } from '../infrastructure/artifacts.ts'
 import { git, runGit } from '../infrastructure/git/runner.ts'
-import { assertWritableWorktrees, GitProjectStore, METADATA_REF, readLocalWriter, SUBJECT_PREFIX } from '../infrastructure/git/store.ts'
+import { assertWritableWorktrees, GitProjectStore, METADATA_REF, protectedCodeRefs, readLocalWriter, SUBJECT_PREFIX } from '../infrastructure/git/store.ts'
 
 /**
  * Final-ledger handover for a single-writer project.
@@ -35,7 +36,7 @@ export interface HandoverOperation {
 }
 
 export interface HandoverManifest {
-  schemaVersion: 1
+  schemaVersion: 1 | 2
   finalTip: Oid
   owner: string
   refs: Record<string, Oid>
@@ -204,15 +205,13 @@ async function artifactsOf(repo: RepositoryIdentity, tip: Oid): Promise<Handover
   return artifacts.sort((left, right) => left.path.localeCompare(right.path))
 }
 
-async function operationsAt(repo: RepositoryIdentity, tip: Oid): Promise<Record<string, Operation>> {
-  const listing = await runGit(repo.worktree, ['ls-tree', '-r', '-z', '--name-only', tip])
-  if (listing.status !== 0) refuse('cannot enumerate operations at the final tip')
+async function operationsAt(repo: RepositoryIdentity, artifacts: readonly HandoverArtifact[]): Promise<Record<string, Operation>> {
   const operations: Record<string, Operation> = {}
-  for (const path of listing.stdout.toString('utf8').split('\0').filter(Boolean)) {
+  for (const { path, hash } of artifacts) {
     if (!/^operations\/[0-9a-f]{64}\.json$/u.test(path)) continue
     let value: unknown
     try {
-      value = JSON.parse(await git(repo.worktree, ['show', tip + ':' + path], { maxBytes: 2 * 1024 * 1024 }))
+      value = JSON.parse(await git(repo.worktree, ['cat-file', 'blob', hash], { maxBytes: 2 * 1024 * 1024 }))
     } catch (error) {
       refuse('operation file ' + path + ' is unreadable: ' + messageOf(error))
     }
@@ -298,23 +297,56 @@ function validateManifestAtTip(repo: RepositoryIdentity, manifest: HandoverManif
     const history = await historyOf(repo, tip)
     if (!sameStrings(history, manifest.history)) refuse('the manifest does not contain the complete commit chain')
     const refs = manifest.refs
-    if (refs === null || typeof refs !== 'object' || Object.keys(refs).length !== 1 || refs[METADATA_REF] !== tip) {
-      refuse('the manifest refs do not identify exactly the authoritative final tip')
+    if (refs === null || typeof refs !== 'object' || Array.isArray(refs) || refs[METADATA_REF] !== tip ||
+        (manifest.schemaVersion === 1 && Object.keys(refs).length !== 1)) {
+      refuse('the manifest refs do not identify the authoritative final tip')
     }
     const actualArtifacts = await artifactsOf(repo, tip)
     validateArtifacts(manifest.requiredArtifacts, actualArtifacts)
+    const projectArtifact = actualArtifacts.find(artifact => artifact.path === 'project.json')
+    if (!projectArtifact) refuse('the final tip does not contain a project record')
     let project: unknown
     try {
-      project = JSON.parse(await git(repo.worktree, ['show', tip + ':project.json'], { maxBytes: 2 * 1024 * 1024 }))
+      project = JSON.parse(await git(repo.worktree, ['cat-file', 'blob', projectArtifact.hash], { maxBytes: 2 * 1024 * 1024 }))
     } catch (error) {
       refuse('the final-tip project record is unreadable: ' + messageOf(error))
     }
     if (project === null || typeof project !== 'object' || (project as { writerId?: unknown }).writerId !== manifest.owner) {
       refuse('the manifest owner does not match the final-tip writer marker')
     }
-    const actualOperations = await operationsAt(repo, tip)
+    const actualOperations = await operationsAt(repo, actualArtifacts)
     return validateOperations(manifest, actualOperations)
   })()
+}
+
+async function verifyTransferredEvidence(
+  repo: RepositoryIdentity, snapshot: Awaited<ReturnType<typeof readSnapshot>>, manifest?: HandoverManifest,
+) {
+  const required = protectedCodeRefs(snapshot)
+  if (manifest?.schemaVersion === 2) {
+    if (Object.keys(manifest.refs).length !== required.size + 1 ||
+        [...required].some(([ref, oid]) => !Object.hasOwn(manifest.refs, ref) || manifest.refs[ref] !== oid)) {
+      refuse('the manifest does not identify every protected code ref in the final ledger')
+    }
+  }
+  if (required.size) {
+    const refs = await git(repo.worktree, ['for-each-ref', '--format=%(refname) %(objectname) %(objecttype) %(symref)', 'refs/ov-taskflow/'])
+    const commits = new Map<string, string>()
+    for (const line of refs.split(/\r?\n/)) {
+      const [ref, oid, type, symbolic] = line.split(' ')
+      if (ref && oid && type === 'commit' && !symbolic) commits.set(ref, oid)
+    }
+    for (const [ref, oid] of required) {
+      if (commits.get(ref) !== oid) refuse('missing or mismatched protected code ref ' + ref)
+    }
+  }
+  for (const workflow of Object.values(snapshot.workflows)) {
+    for (const artifact of Object.values(workflow.artifacts)) {
+      try { await verifyArtifact(repo.commonDir, artifact) }
+      catch (error) { refuse('acceptance artifact ' + artifact.artifactId + ' is unavailable or invalid: ' + messageOf(error)) }
+    }
+  }
+  return required
 }
 
 /**
@@ -334,11 +366,13 @@ export async function exportHandover(repo: RepositoryIdentity): Promise<Handover
   }
   const history = await historyOf(repo, finalTip)
   const requiredArtifacts = await artifactsOf(repo, finalTip)
+  const requiredRefs = await verifyTransferredEvidence(repo, snapshot)
+  if (await refTip(repo, METADATA_REF) !== finalTip) throw new Error('stale_version: the final tip moved while exporting')
   return {
-    schemaVersion: 1,
+    schemaVersion: 2,
     finalTip,
     owner: snapshot.project.writerId,
-    refs: { [METADATA_REF]: finalTip },
+    refs: { [METADATA_REF]: finalTip, ...Object.fromEntries(requiredRefs) },
     history,
     requiredArtifacts,
     operations: operationRecords(snapshot.operations),
@@ -374,7 +408,13 @@ async function createOwnerChangeCommit(repo: RepositoryIdentity, finalTip: Oid, 
 }
 
 /** The old OID is the compare-and-swap precondition; a moved ledger invalidates the handover. */
-async function moveMetadataRef(repo: RepositoryIdentity, newTip: Oid, oldTip: Oid): Promise<boolean> {
+async function moveMetadataRef(repo: RepositoryIdentity, newTip: Oid, oldTip: Oid, requiredRefs?: ReadonlyMap<string, string>): Promise<boolean> {
+  if (requiredRefs?.size) {
+    const commands = ['start', 'update ' + METADATA_REF + ' ' + newTip + ' ' + oldTip]
+    for (const [ref, oid] of requiredRefs) commands.push('verify ' + ref + ' ' + oid)
+    commands.push('prepare', 'commit', '')
+    return (await runGit(repo.worktree, ['update-ref', '--stdin'], { input: commands.join('\n') })).status === 0
+  }
   const result = await runGit(repo.worktree, ['update-ref', METADATA_REF, newTip, oldTip])
   return result.status === 0
 }
@@ -408,6 +448,7 @@ async function resumePendingHandover(repo: RepositoryIdentity, manifest: Handove
   if (parent !== record.finalTip) refuse('the pending owner change is not a direct child of the final tip')
   const changed = await git(repo.worktree, ['diff', '--name-only', record.finalTip, record.handoverTip])
   if (changed !== 'project.json') refuse('the pending owner change modified more than the owner marker')
+  await verifyTransferredEvidence(repo, snapshot, manifest)
 
   const currentLocalOwner = await readLocalWriter(repo).catch(error => {
     throw new Error('corrupt_local_writer_identity: ' + messageOf(error), { cause: error })
@@ -439,8 +480,8 @@ async function resumePendingHandover(repo: RepositoryIdentity, manifest: Handove
  */
 export async function acceptHandover(repo: RepositoryIdentity, manifest: HandoverManifest): Promise<HandoverReceipt> {
   if (manifest === null || typeof manifest !== 'object') throw new Error('invalid_request: handover manifest must be an object')
-  if (manifest.schemaVersion !== 1) refuse('unsupported handover manifest schema')
-  if (typeof manifest.finalTip !== 'string' || typeof manifest.owner !== 'string') refuse('manifest does not declare a final tip and owner')
+  if (manifest.schemaVersion !== 1 && manifest.schemaVersion !== 2) refuse('unsupported handover manifest schema')
+  if (!oidSchema.safeParse(manifest.finalTip).success || typeof manifest.owner !== 'string') refuse('manifest does not declare a final tip and owner')
   if (!Array.isArray(manifest.history) || !Array.isArray(manifest.requiredArtifacts) || !Array.isArray(manifest.operations) || !Array.isArray(manifest.uncertainOperations)) {
     refuse('manifest is missing the history, artifacts, operations or unknown-operation set')
   }
@@ -477,6 +518,7 @@ export async function acceptHandover(repo: RepositoryIdentity, manifest: Handove
     refuse('the final tip cannot be read as a complete ledger: ' + messageOf(error))
   }
   if (snapshot.tip !== manifest.finalTip) refuse('the ledger moved while it was being validated')
+  const requiredRefs = await verifyTransferredEvidence(repo, snapshot, manifest)
 
   const currentLocalOwner = await readLocalWriter(repo).catch(error => {
     throw new Error('corrupt_local_writer_identity: ' + messageOf(error), { cause: error })
@@ -505,7 +547,7 @@ export async function acceptHandover(repo: RepositoryIdentity, manifest: Handove
     await removeHandoverRecord(repo)
     throw error
   }
-  const moved = await moveMetadataRef(repo, handoverTip, manifest.finalTip)
+  const moved = await moveMetadataRef(repo, handoverTip, manifest.finalTip, requiredRefs)
   if (!moved) {
     await removeHandoverRecord(repo)
     refuse('the metadata ref moved while accepting; retry with a fresh manifest')

@@ -1,7 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdirSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 
-import { evaluateWindowsAcl, parseWindowsAcl } from '../src/server/permissions.ts'
+import { assessDirectoryPermissions, assessFilePermissions, evaluateWindowsAcl, evaluateWindowsSecurity, parseWindowsAcl } from '../src/server/permissions.ts'
+import { privateDirectoryFixture } from './helpers.ts'
 
 const identity = { name: 'review-host\\review-user', sid: 'S-1-5-21-1-2-3-1001' }
 const trustedRoot = 'C:\\trusted'
@@ -88,4 +91,31 @@ test('windows_acl_empty_or_blank_output_is_never_private', () => {
   assert.ok(empty.detail.length > 0)
   const blank = evaluateWindowsAcl({ directoryPath: directory, directoryAcl: '   \n\t\n', rootPath: trustedRoot, rootAcl, identity })
   assert.equal(blank.private, false)
+})
+
+test('numeric_windows_acl_keeps_broad_write_unknown_right_and_owner_boundaries', () => {
+  const owner = { sid: identity.sid, mask: 0x1f01ff, deny: false }
+  const secure = { sid: identity.sid, directory: [owner], root: [owner] }
+  assert.equal(evaluateWindowsSecurity(secure).private, true)
+  for (const mask of [0x2, 0x4, 0x10, 0x40, 0x100, 0x10000, 0x40000, 0x80000, 0x10000000, 0x40000000, 0x02000000]) {
+    const broad = { sid: 'S-1-1-0', mask, deny: false }
+    assert.equal(evaluateWindowsSecurity({ ...secure, directory: [owner, broad] }).private, false, 'broad write mask ' + mask.toString(16))
+    assert.equal(evaluateWindowsSecurity({ ...secure, root: [owner, broad] }).private, false, 'broad root write mask ' + mask.toString(16))
+  }
+  assert.equal(evaluateWindowsSecurity({ ...secure, directory: [owner, { sid: 'S-1-1-0', mask: 0x120089, deny: false }] }).private, true)
+  assert.equal(evaluateWindowsSecurity({ ...secure, directory: [owner, { sid: 'S-1-1-0', mask: 0x200, deny: false }] }).private, false)
+  assert.equal(evaluateWindowsSecurity({ ...secure, directory: [{ ...owner, sid: 'S-1-5-18' }] }).private, false)
+  assert.equal(evaluateWindowsSecurity({ ...secure, directory: [owner, { sid: 'S-1-1-0', mask: 0x1f01ff, deny: true }] }).private, true)
+})
+
+test('Windows numeric ACL inspection reads a credential beyond MAX_PATH', { skip: process.platform !== 'win32' }, t => {
+  const root = privateDirectoryFixture(t, 'long-acl')
+  const directory = join(root, 'nested-' + 'p'.repeat(100), 'credentials-' + 'q'.repeat(90))
+  const file = join(directory, 'credential-' + 'r'.repeat(64) + '.json')
+  mkdirSync(directory, { recursive: true })
+  writeFileSync(file, '{}')
+  assert.ok(file.length > 260)
+  for (const assessment of [assessDirectoryPermissions(directory, { trustedRoot: root }), assessFilePermissions(file, { trustedRoot: root })]) {
+    assert.equal(assessment.private, true, assessment.detail)
+  }
 })

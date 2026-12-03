@@ -1,0 +1,149 @@
+{
+  "schemaVersion": 1,
+  "role": "coordinator",
+  "authority": "The service authorizes every request from its verified capability. This reference grants no permissions.",
+  "tools": [
+    {
+      "name": "taskflow_discover",
+      "readOnly": true,
+      "inputRef": "taskflow_discover.json"
+    },
+    {
+      "name": "taskflow_tasks",
+      "readOnly": true,
+      "inputRef": "taskflow_tasks.json"
+    },
+    {
+      "name": "taskflow_evidence",
+      "readOnly": true,
+      "inputRef": "taskflow_evidence.json"
+    },
+    {
+      "name": "taskflow_operation",
+      "readOnly": true,
+      "inputRef": "taskflow_operation.json"
+    },
+    {
+      "name": "taskflow_status",
+      "readOnly": true,
+      "inputRef": "taskflow_status.json"
+    },
+    {
+      "name": "taskflow_context",
+      "readOnly": true,
+      "inputRef": "taskflow_context.json"
+    },
+    {
+      "name": "taskflow_diff",
+      "readOnly": true,
+      "inputRef": "taskflow_diff.json"
+    },
+    {
+      "name": "taskflow_events",
+      "readOnly": true,
+      "inputRef": "taskflow_events.json"
+    },
+    {
+      "name": "taskflow_artifacts",
+      "readOnly": true,
+      "inputRef": "taskflow_artifacts.json"
+    },
+    {
+      "name": "taskflow_task_create",
+      "description": "Create a local task or a managed Issue on the configured provider. For an uncertain native result, replay the exact requestId and inputs to inspect the original write.",
+      "readOnly": false,
+      "inputRef": "taskflow_task_create.json"
+    },
+    {
+      "name": "taskflow_task_adopt",
+      "description": "Register an existing native issue and optionally bind its exact PR. Use the identities returned by discovery or the configured provider.",
+      "readOnly": false,
+      "inputRef": "taskflow_task_adopt.json"
+    },
+    {
+      "name": "taskflow_task_sync",
+      "description": "Synchronize a managed native Issue with the current provider requirements. Changes invalidate prior design, delivery and review evidence for the current version.",
+      "readOnly": false,
+      "inputRef": "taskflow_task_sync.json"
+    },
+    {
+      "name": "taskflow_task_update",
+      "description": "Update task requirements against expectedVersion. Native Issue title/body edits refresh the provider basis before PATCH. Replay an uncertain result with the same requestId and inputs.",
+      "readOnly": false,
+      "inputRef": "taskflow_task_update.json"
+    },
+    {
+      "name": "taskflow_feedback",
+      "description": "Record the original feedback with its stable sourceRef and prepare continuation of the bound role session.",
+      "readOnly": false,
+      "inputRef": "taskflow_feedback.json"
+    },
+    {
+      "name": "taskflow_assignment_transition",
+      "description": "Prepare a role and its scoped Token before host creation. The trusted coordinator may bind_session to the actual created session; the role acknowledges through its own connection. Cancel or fail stops assignment access. Preparation and session binding do not prove host execution.",
+      "readOnly": false,
+      "inputRef": "taskflow_assignment_transition.json"
+    },
+    {
+      "name": "taskflow_delivery_publish",
+      "description": "Publish the current frozen delivery to its configured remote task branch. Replay the same requestId to reconcile an interrupted publication.",
+      "readOnly": false,
+      "inputRef": "taskflow_delivery_publish.json"
+    },
+    {
+      "name": "taskflow_pull_request_publish",
+      "description": "Create or verify the pull request for an already confirmed remote branch publication. Replay the same requestId to reconcile creation.",
+      "readOnly": false,
+      "inputRef": "taskflow_pull_request_publish.json"
+    },
+    {
+      "name": "taskflow_acceptance_submit",
+      "description": "Submit current acceptance material with verifiable artifacts from the bound acceptance role.",
+      "readOnly": false,
+      "inputRef": "taskflow_acceptance_submit.json"
+    },
+    {
+      "name": "taskflow_merge_prepare",
+      "description": "Prepare an exact target-bound merge decision request for explicit user approval.",
+      "readOnly": false,
+      "inputRef": "taskflow_merge_prepare.json"
+    },
+    {
+      "name": "taskflow_merge_run",
+      "description": "Run the exact approved merge. Replaying the same requestId reuses its persisted intent.",
+      "readOnly": false,
+      "inputRef": "taskflow_merge_run.json"
+    },
+    {
+      "name": "taskflow_decision_record",
+      "description": "Record an explicit user decision for the current request, evidence and target identity.",
+      "readOnly": false,
+      "inputRef": "taskflow_decision_record.json"
+    },
+    {
+      "name": "taskflow_check_run",
+      "description": "Request checks for a frozen revision. An intentional rerun needs a new planId. Unknown older effects block new execution.",
+      "readOnly": false,
+      "inputRef": "taskflow_check_run.json"
+    },
+    {
+      "name": "taskflow_check_sync",
+      "description": "Refresh a remote check for the exact PR revision. A valid trusted checkout attestation and fresh native success are required to satisfy the gate.",
+      "readOnly": false,
+      "inputRef": "taskflow_check_sync.json"
+    },
+    {
+      "name": "taskflow_control",
+      "description": "Request a permitted pause, resume, stop or close transition against the current version.",
+      "readOnly": false,
+      "inputRef": "taskflow_control.json"
+    },
+    {
+      "name": "taskflow_advance",
+      "description": "Reconcile persisted operations and prepare currently allowed work. Unknown effects are inspected before further execution.",
+      "readOnly": false,
+      "inputRef": "taskflow_advance.json"
+    }
+  ],
+  "outputSchemaRef": "result.json"
+}

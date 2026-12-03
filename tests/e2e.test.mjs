@@ -14,6 +14,28 @@ import { runCheck } from '../lib/checks.js'
 const NODE = process.execPath
 const CLI = fileURLToPath(new URL('../scripts/taskflow.mjs', import.meta.url))
 
+test('service initialization blocks the old CLI and an already running legacy write', t => {
+  const { root, git, base } = fixture(t)
+  const store = new Taskflow(root).store
+  store.update(() => {})
+  const previous = store.head()
+  const serviceRef = 'refs/heads/ov-taskflow'
+
+  // The callback models initialization after the old writer has read its snapshot.
+  assert.throws(() => store.update(data => {
+    git('update-ref', serviceRef, base)
+    data.journal.push({ note: 'must not publish after initialization' })
+  }), /service_managed/)
+  assert.equal(store.head(), previous)
+  assert.equal(git('rev-parse', serviceRef), base)
+  assert.throws(() => store.update(() => assert.fail('legacy mutation callback ran')), /service_managed/)
+  assert.throws(
+    () => execFileSync(NODE, [CLI, 'init', '--repo', root], { encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] }),
+    error => error.status === 1 && /service_managed/.test(error.stderr),
+  )
+  assert.equal(store.head(), previous)
+})
+
 const settings = {
   implement: { provider: 'test', model: 'coder', thresholdRatio: 0.7 },
   reviewers: [

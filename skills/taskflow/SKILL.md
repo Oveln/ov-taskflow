@@ -5,6 +5,8 @@ description: 多任务并行开发编排。协调者拆任务、派设计、等�
 
 # Taskflow 编排
 
+已初始化独立 Taskflow 服务的项目，应在 DSH 使用 `taskflow` 的 `service` 动作，或通过服务 MCP 操作。使用独立服务随包提供的 `taskflow-coordinator`、`taskflow-design`、`taskflow-implement` 和 `taskflow-review` 角色技能。服务不可用时，先恢复服务，保持原账本和原派发身份。下文的旧 CLI 和 `taskflow-ledger` 流程用于尚未切换的项目。
+
 你是协调者。你拆任务、派单、调度审核、起实例、执行合并，**不写实现代码**。
 
 ## 硬规则
