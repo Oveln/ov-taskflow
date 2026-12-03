@@ -31,6 +31,10 @@ function run(command, args, expected) {
   return result.stdout.trim()
 }
 function git(cwd, ...args) { return run('git', ['-C', cwd, ...args]) }
+function probe(cwd, ...args) {
+  const result = spawnSync('git', ['-C', cwd, ...args], { cwd: root, env, encoding: 'utf8', windowsHide: true, timeout: 120_000 })
+  return { status: result.status, stdout: result.stdout.trim(), stderr: result.stderr.trim() }
+}
 run(process.execPath, [npm, 'install', '--prefix', root, '--omit=dev', '--no-audit', '--no-fund', '--ignore-scripts', archive])
 const pkg = join(root, 'node_modules', 'ov-taskflow-service', 'dist', 'src')
 const bin = join(pkg, 'cli', 'main.js')
@@ -44,8 +48,10 @@ writeFileSync(join(source, 'README.md'), 'Synthetic fixture\n')
 git(source, 'add', 'README.md')
 git(source, '-c', 'commit.gpgSign=false', 'commit', '-m', 'fixture')
 const base = git(source, 'rev-parse', 'HEAD')
-cli(source, 'init', '--backend', 'local')
-cli(source, 'task', 'create', '--title', 'Portable evidence')
+const initOutput = cli(source, 'init', '--backend', 'local')
+const taskOutput = cli(source, 'task', 'create', '--title', 'Portable evidence')
+if (process.platform === 'win32') console.error('handover-diagnostic init', initOutput)
+if (process.platform === 'win32') console.error('handover-diagnostic task', taskOutput)
 run('git', ['clone', '--no-local', source, receiver])
 
 git(source, 'switch', '-c', 'delivery')
@@ -59,6 +65,15 @@ const sourceId = await locateRepository(source)
 const sourceArtifactDir = join(sourceId.commonDir, 'ov-taskflow', 'artifacts')
 mkdirSync(sourceArtifactDir, { recursive: true })
 writeFileSync(join(sourceArtifactDir, sha256), content)
+if (process.platform === 'win32') console.error('handover-diagnostic refs', JSON.stringify({
+  source, sourceId,
+  refs: probe(source, 'for-each-ref', '--format=%(refname) %(objectname)', 'refs/heads'),
+  verify: probe(source, 'rev-parse', '--verify', '--quiet', 'refs/heads/ov-taskflow'),
+  top: probe(source, 'rev-parse', '--show-toplevel'),
+  common: probe(source, 'rev-parse', '--git-common-dir'),
+  loose: existsSync(join(source, '.git', 'refs', 'heads', 'ov-taskflow')),
+  packed: existsSync(join(source, '.git', 'packed-refs')),
+}))
 const store = await GitProjectStore.open(sourceId)
 const current = await store.read()
 await store.transact(current.tip, draft => {
