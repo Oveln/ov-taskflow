@@ -59,9 +59,9 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or @($package).Count -ne 1) { throw 'Could not pack Taskflow' }
           node scripts/verify-installed-handover.mjs (Join-Path $dir.FullName $package[0].filename) (Join-Path $dir.FullName 'receipt.json')
       - name: Install Chromium
-        run: npm exec -- playwright install --with-deps chromium
+        run: node node_modules/@playwright/test/cli.js install --with-deps chromium
       - name: Read-only browser tests
-        run: npm exec -- playwright test
+        run: node node_modules/@playwright/test/cli.js test
   minimum-git:
     name: Windows / Git 2.31.0
     runs-on: windows-latest
