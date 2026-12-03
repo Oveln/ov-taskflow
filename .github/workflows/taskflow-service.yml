@@ -43,6 +43,7 @@ jobs:
         id: pnpm-store
         run: echo "dir=$(npm exec --yes --package=pnpm@11.28.5 -- pnpm store path)" >> "$GITHUB_OUTPUT"
       - name: Cache pnpm store
+        if: runner.os != 'Windows'
         uses: actions/cache@v4
         with:
           path: ${{ steps.pnpm-store.outputs.dir }}
