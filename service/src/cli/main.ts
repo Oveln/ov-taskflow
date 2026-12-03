@@ -13,7 +13,7 @@ import { projectQuery } from '../application/query.ts'
 import { parseConfig } from '../contracts/config.ts'
 import type { ActorContext } from '../contracts/model.ts'
 import { join, resolve } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { setup } from './setup.ts'
 
 export const VERSION = '0.0.1-beta.1'
@@ -335,7 +335,13 @@ function processIO(): CliIO {
 }
 
 const invokedPath = process.argv[1]
-// npm exposes Unix executables through symlinks. Resolve the link before checking the entry.
-if (invokedPath !== undefined && pathToFileURL(await realpath(resolve(invokedPath))).href === import.meta.url) {
-  process.exitCode = await main(process.argv.slice(2), processIO())
+// npm exposes Unix executables through symlinks, and Windows reports temporary directories as
+// 8.3 short paths (RUNNER~1) while Node keeps the invoked spelling in import.meta.url. Resolve
+// BOTH sides to their canonical long form before comparing, or the CLI silently does nothing.
+if (invokedPath !== undefined) {
+  const [invoked, entry] = await Promise.all([
+    realpath(resolve(invokedPath)).then(pathToFileURL).then(url => url.href),
+    realpath(fileURLToPath(import.meta.url)).then(pathToFileURL).then(url => url.href),
+  ])
+  if (invoked === entry) process.exitCode = await main(process.argv.slice(2), processIO())
 }
