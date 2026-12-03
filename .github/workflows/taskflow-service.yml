@@ -39,6 +39,14 @@ jobs:
         run: |
           node --version
           git --version
+      - name: Resolve pnpm store path
+        id: pnpm-store
+        run: echo "dir=$(npm exec --yes --package=pnpm@11.28.5 -- pnpm store path)" >> "$GITHUB_OUTPUT"
+      - name: Cache pnpm store
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.pnpm-store.outputs.dir }}
+          key: pnpm-store-${{ runner.os }}-${{ matrix.node }}-${{ hashFiles('service/pnpm-lock.yaml') }}
       - name: Install locked dependencies
         run: npm exec --yes --package=pnpm@11.28.5 -- pnpm install --frozen-lockfile
       - name: Type check
@@ -46,7 +54,7 @@ jobs:
       - name: Build
         run: node scripts/build.mjs
       - name: Run all service tests
-        run: node scripts/test.mjs all
+        run: node scripts/test.mjs all --jobs 4
       - name: Verify explicit integration target guards without credentials
         run: node --test test-integration/target.test.mjs
       - name: Test installed release package
@@ -58,10 +66,19 @@ jobs:
           $package = (npm pack --json --ignore-scripts --pack-destination $dir.FullName | Out-String) | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0 -or @($package).Count -ne 1) { throw 'Could not pack Taskflow' }
           node scripts/verify-installed-handover.mjs (Join-Path $dir.FullName $package[0].filename) (Join-Path $dir.FullName 'receipt.json')
+      - name: Cache Playwright Chromium
+        uses: actions/cache@v4
+        with:
+          path: playwright-browsers
+          key: playwright-chromium-${{ runner.os }}-${{ matrix.node }}-1.65.2
       - name: Install Chromium
         run: node node_modules/@playwright/test/cli.js install --with-deps chromium
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/playwright-browsers
       - name: Read-only browser tests
         run: node node_modules/@playwright/test/cli.js test
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/playwright-browsers
   minimum-git:
     name: Windows / Git 2.31.0
     runs-on: windows-latest
