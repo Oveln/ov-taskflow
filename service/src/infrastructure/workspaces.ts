@@ -170,7 +170,7 @@ export class WorkspaceManager implements WorkspacePort {
         const { commonDir, worktree } = this.deps.repository
         const separate = needsSeparateCheckout(cwd)
         const args = separate ? ['--git-dir=.'] : []
-        args.push('-c', 'core.autocrlf=false', 'worktree', 'add', '--lock')
+        args.push('-c', 'core.longpaths=true', '-c', 'core.autocrlf=false', 'worktree', 'add', '--lock')
         if (separate) args.push('--no-checkout')
         if (branch === null) args.push('--detach'); else args.push('-b', branch)
         args.push(separate ? relative(commonDir, cwd) : cwd, this.fixedHead(action))

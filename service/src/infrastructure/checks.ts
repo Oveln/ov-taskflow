@@ -207,7 +207,7 @@ export class CheckRunner implements OperationExecutor {
       const { commonDir, worktree } = this.deps.repository
       const separate = needsSeparateCheckout(cwd)
       const args = separate ? ['--git-dir=.'] : []
-      args.push('-c', 'core.autocrlf=false', '-c', 'core.hooksPath=' + temporary, 'worktree', 'add', '--detach')
+      args.push('-c', 'core.longpaths=true', '-c', 'core.autocrlf=false', '-c', 'core.hooksPath=' + temporary, 'worktree', 'add', '--detach')
       if (separate) args.push('--no-checkout')
       args.push(separate ? relative(commonDir, cwd) : cwd, action.stamp.head!)
       await invoke(separate ? commonDir : worktree, args)

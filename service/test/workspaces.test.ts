@@ -44,6 +44,7 @@ test('workspace_creation_receipt_loss_reuses_directory', async t => {
 test('deep Windows workspace creates a populated checkout and reopens its original branch', { skip: process.platform !== 'win32' }, async t => {
   const padding = Math.max(0, 154 - Buffer.byteLength(tmpdir()))
   const f = await applicationFixture(t, { name: 'deep-workspace-' + 'p'.repeat(padding), designRequired: false })
+  f.repo.git(['config', 'core.longpaths', 'false'])
   const action = await f.intent('implement', 'deep-workspace')
   const area = await f.workspace.ensure(action)
   assert.ok(Buffer.byteLength(join(area.cwd, '.git')) > 220)
@@ -52,6 +53,7 @@ test('deep Windows workspace creates a populated checkout and reopens its origin
   assert.equal(area.head, f.repo.base)
   assert.equal((await new WorkspaceManager(f.deps).ensure(action)).cwd, area.cwd)
   assert.equal(f.repo.git(['symbolic-ref', '--short', 'HEAD']), 'main')
+  assert.equal(f.repo.git(['config', '--local', 'core.longpaths']), 'false', 'creation must not change the user configuration')
 })
 
 test('review_and_acceptance_use_fixed_detached_head', async t => {
