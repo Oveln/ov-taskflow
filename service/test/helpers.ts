@@ -22,9 +22,9 @@ import { currentStamp, factsFromSnapshot } from '../src/domain/workflow.ts'
 import { config as localConfig, actor as localActor } from './local-fixture.ts'
 
 /**
- * A genuinely private capability directory fixture. On Windows the worktree inherits write grants
- * from the sandbox ACL, so a new directory under LocalAppData (which inherits a profile DACL that
- * only this user, SYSTEM and Administrators can write) is used; no ACL is modified anywhere.
+ * A disposable capability directory under the supplied base. Windows inherits the base DACL;
+ * this helper does not make it private or change ACLs. Tests needing a private trusted root must
+ * establish and verify that boundary explicitly.
  */
 export function privateDirectoryFixture(t: TestContext, prefix = 'taskflow-capability', base = process.cwd()): string {
   const directory = mkdtempSync(join(base, '.b2-' + prefix + '-'))

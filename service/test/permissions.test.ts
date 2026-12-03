@@ -1,10 +1,11 @@
-import test from 'node:test'
+import test, { type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdirSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { join, toNamespacedPath } from 'node:path'
 
 import { assessDirectoryPermissions, assessFilePermissions, evaluateWindowsAcl, evaluateWindowsSecurity, parseWindowsAcl } from '../src/server/permissions.ts'
 import { privateDirectoryFixture } from './helpers.ts'
+import { fileProcess } from './process-fixture.ts'
 
 const identity = { name: 'review-host\\review-user', sid: 'S-1-5-21-1-2-3-1001' }
 const trustedRoot = 'C:\\trusted'
@@ -108,8 +109,34 @@ test('numeric_windows_acl_keeps_broad_write_unknown_right_and_owner_boundaries',
   assert.equal(evaluateWindowsSecurity({ ...secure, directory: [owner, { sid: 'S-1-1-0', mask: 0x1f01ff, deny: true }] }).private, true)
 })
 
-test('Windows numeric ACL inspection reads a credential beyond MAX_PATH', { skip: process.platform !== 'win32' }, t => {
+/** Mutate only a newly created fixture or one of its entries, including paths beyond MAX_PATH. */
+function fixtureAcl(path: string, privateRoot: boolean): void {
+  const encodedPath = Buffer.from(toNamespacedPath(path), 'utf8').toString('base64')
+  const script = `$ErrorActionPreference='Stop'
+$path=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encodedPath}'))
+${privateRoot ? `
+$acl=[Security.AccessControl.DirectorySecurity]::new()
+$acl.SetAccessRuleProtection($true,$false)
+$sid=[Security.Principal.WindowsIdentity]::GetCurrent().User
+$rule=[Security.AccessControl.FileSystemAccessRule]::new($sid,'FullControl','ContainerInherit,ObjectInherit','None','Allow')
+$acl.AddAccessRule($rule)
+[IO.Directory]::SetAccessControl($path,$acl)` : `
+$isDirectory=[IO.Directory]::Exists($path)
+$acl=if($isDirectory){[IO.Directory]::GetAccessControl($path)}else{[IO.File]::GetAccessControl($path)}
+$sid=[Security.Principal.SecurityIdentifier]::new('S-1-5-11')
+$rule=[Security.AccessControl.FileSystemAccessRule]::new($sid,'Write','None','None','Allow')
+$acl.AddAccessRule($rule)
+if($isDirectory){[IO.Directory]::SetAccessControl($path,$acl)}else{[IO.File]::SetAccessControl($path,$acl)}`}
+`
+  const result = fileProcess('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], process.cwd())
+  assert.equal(result.status, 0, 'fixture ACL configuration failed: ' + result.stderr)
+}
+
+function longCredentialFixture(t: TestContext) {
   const root = privateDirectoryFixture(t, 'long-acl')
+  // The checkout may inherit broad write grants on hosted runners. Protect only this fresh root
+  // before creating descendants, rather than depending on the host's inherited DACL.
+  fixtureAcl(root, true)
   const directory = join(root, 'nested-' + 'p'.repeat(100), 'credentials-' + 'q'.repeat(90))
   const file = join(directory, 'credential-' + 'r'.repeat(64) + '.json')
   mkdirSync(directory, { recursive: true })
@@ -118,4 +145,25 @@ test('Windows numeric ACL inspection reads a credential beyond MAX_PATH', { skip
   for (const assessment of [assessDirectoryPermissions(directory, { trustedRoot: root }), assessFilePermissions(file, { trustedRoot: root })]) {
     assert.equal(assessment.private, true, assessment.detail)
   }
+  return { root, directory, file }
+}
+
+test('Windows numeric ACL inspection reads a credential beyond MAX_PATH', { skip: process.platform !== 'win32' }, t => {
+  longCredentialFixture(t)
 })
+
+for (const entry of ['root', 'directory', 'file'] as const) {
+  test('Windows long-path ACL rejects real broad write on ' + entry, { skip: process.platform !== 'win32' }, t => {
+    const fixture = longCredentialFixture(t)
+    // No inheritance flags: root and entry cases exercise their respective boundaries separately.
+    fixtureAcl(fixture[entry], false)
+    const assessments = entry === 'root'
+      ? [assessDirectoryPermissions(fixture.directory, { trustedRoot: fixture.root }), assessFilePermissions(fixture.file, { trustedRoot: fixture.root })]
+      : [entry === 'directory' ? assessDirectoryPermissions(fixture.directory, { trustedRoot: fixture.root }) : assessFilePermissions(fixture.file, { trustedRoot: fixture.root })]
+    for (const assessment of assessments) {
+      assert.equal(assessment.private, false, assessment.detail)
+      assert.match(assessment.detail, entry === 'root' ? /trusted project root is writable by a broad group/i : /can write the credential store but cannot write the trusted project root/i)
+      assert.match(assessment.detail, /s-1-5-11/i)
+    }
+  })
+}
