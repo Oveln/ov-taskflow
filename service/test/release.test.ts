@@ -21,6 +21,7 @@ const serviceRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const npmCli = [
   join(dirname(execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js'),
   resolve(dirname(execPath), '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+  ...[2, 3, 4, 5].map(level => resolve(dirname(execPath), ...Array(level).fill('..'), 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js')),
   ...Object.entries(process.env).filter(([name, value]) => name === 'npm_execpath' && value?.endsWith('npm-cli.js')).map(([, value]) => value),
 ].find(path => path && existsSync(path))
 

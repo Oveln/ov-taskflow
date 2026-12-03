@@ -14,6 +14,7 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const npm = [
   join(dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js'),
   resolve(dirname(process.execPath), '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+  ...[2, 3, 4, 5].map(level => resolve(dirname(process.execPath), ...Array(level).fill('..'), 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js')),
   ...Object.entries(process.env).filter(([name, value]) => name === 'npm_execpath' && value?.endsWith('npm-cli.js')).map(([, value]) => value),
 ].find(path => path && existsSync(path))
 if (!npm) throw new Error('npm CLI is required for the isolated production install check')
